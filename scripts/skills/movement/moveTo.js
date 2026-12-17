@@ -43,10 +43,8 @@ function parsePos(pos) {
 
 function isNavEmpty(nav) {
   if (!nav) return true;
-  if (nav.isFullPath === false && (!Array.isArray(nav.path) || nav.path.length === 0)) {
-    return true;
-  }
-  return false;
+  if (Array.isArray(nav.path)) return nav.path.length === 0;
+  return nav.isFullPath === false;
 }
 
 export default defineSkill({
@@ -68,7 +66,8 @@ export default defineSkill({
     const state = ctx.skillState;
     const targetPos = parsePos(eff.pos);
     const range = Number.isFinite(eff.range) && eff.range > 0 ? eff.range : DEFAULT_RANGE;
-    const speed = Number.isFinite(eff.speed) && eff.speed > 0 ? eff.speed : DEFAULT_SPEED;
+    const rawSpeed = Number.isFinite(eff.speed) ? eff.speed : DEFAULT_SPEED;
+    const speed = Math.min(1.0, Math.max(0.05, rawSpeed));
 
     state.targetPos = targetPos;
     state.range = range;
@@ -97,13 +96,11 @@ export default defineSkill({
 
     if (initialDist <= range) return;
 
-    lookAtPos(ctx, targetPos);
-    const nav = navigateTo(ctx, targetPos, speed);
+    lookAtPos(ctx, state.targetPos);
+    const nav = navigateTo(ctx, state.targetPos, state.speed);
     if (isNavEmpty(nav)) {
       state.navFailCount = 1;
-      if (initialDist <= range + 3) {
-        moveDirectTo(ctx, targetPos, speed);
-      }
+      moveDirectTo(ctx, state.targetPos, state.speed);
     }
   },
 
@@ -138,9 +135,7 @@ export default defineSkill({
 
       if (isNavEmpty(nav)) {
         state.navFailCount++;
-        if (d <= state.range + 3) {
-          moveDirectTo(ctx, state.targetPos, state.speed);
-        }
+        moveDirectTo(ctx, state.targetPos, state.speed);
         if (state.navFailCount >= MAX_NAV_FAILS && state.stallCount >= 1) {
           stopMoving(ctx);
           return SkillResult.failed("path_blocked");
@@ -167,7 +162,7 @@ export default defineSkill({
           ctx.bot.jump();
         } catch {}
         const nav = navigateTo(ctx, state.targetPos, state.speed);
-        if (isNavEmpty(nav) && d <= state.range + 3) {
+        if (isNavEmpty(nav)) {
           moveDirectTo(ctx, state.targetPos, state.speed);
         }
         state.lastNavTick = ctx.tick;

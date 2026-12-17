@@ -9,13 +9,25 @@ import {
   stopMoving
 } from "../../core/primitives.js";
 
-const MIN_DIST = 3.0;
-const MAX_DIST = 7.0;
-const SETTLE_DIST = 4.8;
+const MIN_DIST = 1.6;
+const MAX_DIST = 3.5;
+const SETTLE_DIST = 2.5;
 const SPRINT_DIST = 14.0;
+const APPROACH_SPEED = 1.0;
+const BACKOFF_SPEED = 0.8;
 const NAV_REFRESH_TICKS = 12;
 const STALL_CHECK_TICKS = 30;
 const MAX_STALL_COUNT = 4;
+
+const PLACEHOLDER_TARGETS = new Set([
+  "me",
+  "you",
+  "player",
+  "user",
+  "owner",
+  "speaker",
+  ""
+]);
 
 const UNSAFE_IDS = new Set([
   "minecraft:lava",
@@ -45,10 +57,31 @@ function getArgs(ctx, args) {
   return args ?? ctx?.args ?? {};
 }
 
+function clampSpeed(speed, fallback = 1.0) {
+  const val = Number.isFinite(speed) ? speed : fallback;
+  return Math.min(1.0, Math.max(0.05, val));
+}
+
+function isNavEmpty(nav) {
+  if (!nav) return true;
+  if (Array.isArray(nav.path)) return nav.path.length === 0;
+  return nav.isFullPath === false;
+}
+
 function resolveTargetName(ctx, args) {
   const eff = getArgs(ctx, args);
-  const name = eff.targetName ?? ctx?.memory?.ownerName ?? null;
-  return typeof name === "string" && name.trim().length > 0 ? name.trim() : null;
+  const raw = typeof eff.targetName === "string" ? eff.targetName.trim() : "";
+  if (raw.length > 0 && !PLACEHOLDER_TARGETS.has(raw.toLowerCase())) {
+    return raw;
+  }
+  const owner =
+    typeof ctx?.memory?.ownerName === "string" ? ctx.memory.ownerName.trim() : "";
+  if (owner.length > 0) return owner;
+  const nearest =
+    typeof ctx?.sensors?.nearestPlayer?.name === "string"
+      ? ctx.sensors.nearestPlayer.name.trim()
+      : "";
+  return nearest.length > 0 ? nearest : null;
 }
 
 function setSprintingSafe(bot, value) {
@@ -59,13 +92,15 @@ function setSprintingSafe(bot, value) {
 
 function locateTarget(ctx, targetName) {
   const botDimId = ctx.dimension?.id ?? ctx.bot?.dimension?.id ?? null;
+  const targetLower = targetName.toLowerCase();
 
   // Check all online players first to detect dimension switches cleanly
   try {
     const players = world.getAllPlayers();
     for (const player of players) {
       if (!isEntityValid(player)) continue;
-      if (player.name !== targetName) continue;
+      if (player.id && ctx.bot?.id && player.id === ctx.bot.id) continue;
+      if (player.name?.toLowerCase() !== targetLower) continue;
       if (botDimId && player.dimension?.id && player.dimension.id !== botDimId) {
         return { status: "wrong_dimension", entity: null };
       }
@@ -98,13 +133,34 @@ function isStepBackSafe(ctx, pos) {
   return true;
 }
 
+function issueApproachMove(ctx, target, targetPos, speed) {
+  const clamped = clampSpeed(speed, APPROACH_SPEED);
+  let nav = null;
+
+  try {
+    if (ctx.bot.isOnGround !== false) {
+      nav = ctx.bot.navigateToEntity?.(target, clamped) ?? null;
+    }
+  } catch {
+    nav = null;
+  }
+
+  if (isNavEmpty(nav)) {
+    nav = navigateTo(ctx, targetPos, clamped);
+  }
+
+  if (isNavEmpty(nav)) {
+    moveDirectTo(ctx, targetPos, clamped);
+  }
+}
+
 export default defineSkill({
   id: "followEntity",
   category: "movement",
   priority: SkillPriority.SOCIAL,
   interruptible: true,
   isReflex: false,
-  description: "Tracks args.targetName or ctx.memory.ownerName, keeping 3-7 blocks distance and stopping cleanly on logoff or dimension change.",
+  description: "Tracks args.targetName or ctx.memory.ownerName, keeping 1.6-3.5 blocks distance and stopping cleanly on logoff or dimension change.",
 
   canRun(ctx, args) {
     if (!isEntityValid(ctx?.bot)) return false;
@@ -162,9 +218,16 @@ export default defineSkill({
 
     const d = dist(botPos, targetPos);
 
-    // Too far: approach until comfortably inside [3, 7]
+    // Too far: approach until comfortably inside [1.6, 3.5]
     if (d > MAX_DIST || (state.mode === "approach" && d > SETTLE_DIST)) {
-      state.mode = "approach";
+      if (state.mode !== "approach") {
+        state.mode = "approach";
+        state.stallCount = 0;
+        state.lastProgressTick = ctx.tick;
+        state.lastProgressPos = { x: botPos.x, y: botPos.y, z: botPos.z };
+        state.lastNavTick = -999;
+      }
+
       const sprint = d > SPRINT_DIST;
       setSprintingSafe(ctx.bot, sprint);
 
@@ -172,11 +235,7 @@ export default defineSkill({
         !state.lastTargetPos || dist(targetPos, state.lastTargetPos) >= 2.0;
 
       if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS || targetMoved) {
-        const speed = sprint ? 1.2 : 1.0;
-        const nav = navigateTo(ctx, targetPos, speed);
-        if (!nav && d <= 10) {
-          moveDirectTo(ctx, targetPos, speed);
-        }
+        issueApproachMove(ctx, target, targetPos, APPROACH_SPEED);
         state.lastNavTick = ctx.tick;
         state.lastTargetPos = { x: targetPos.x, y: targetPos.y, z: targetPos.z };
       }
@@ -203,7 +262,7 @@ export default defineSkill({
       return SkillResult.running();
     }
 
-    // Too close (< 3 blocks): gently back up if ground behind is safe
+    // Too close (< 1.6 blocks): gently back up if ground behind is safe
     if (d < MIN_DIST) {
       state.mode = "backoff";
       state.stallCount = 0;
@@ -227,7 +286,7 @@ export default defineSkill({
       };
 
       if (isStepBackSafe(ctx, backPos)) {
-        moveDirectTo(ctx, backPos, 0.85);
+        moveDirectTo(ctx, backPos, clampSpeed(BACKOFF_SPEED, BACKOFF_SPEED));
       } else {
         stopMoving(ctx);
       }
@@ -235,7 +294,7 @@ export default defineSkill({
       return SkillResult.running();
     }
 
-    // Comfortable band [3, 7]: hold position and face target
+    // Comfortable band [1.6, 3.5]: hold position and face target
     if (state.mode !== "idle") {
       state.mode = "idle";
       state.stallCount = 0;
