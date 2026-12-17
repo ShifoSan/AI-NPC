@@ -4,20 +4,28 @@ import {
   floorPos,
   getBlockSafe,
   lookAtPos,
-  moveDirectTo,
   navigateTo,
   stopMoving
 } from "../../core/primitives.js";
 
-const MIN_DIST = 12;
-const MAX_DIST = 28;
+const DEFAULT_MIN_DIST = 12;
+const DEFAULT_MAX_DIST = 28;
 const ARRIVE_RANGE = 2.5;
-const MAX_BLOCK_CHECKS_PER_TICK = 24;
 const MAX_CANDIDATES = 24;
-const MAX_RETRIES = 2;
-const NAV_REFRESH_TICKS = 20;
-const PROGRESS_WINDOW_TICKS = 35;
-const WALK_TIMEOUT_TICKS = 260;
+const MAX_BLOCK_CHECKS = 24;
+const SCAN_UP = 5;
+const SCAN_DOWN = 5;
+const NAV_REFRESH_TICKS = 25;
+const STALL_CHECK_TICKS = 25;
+const MAX_STALL_COUNT = 3;
+const WALK_TIMEOUT_TICKS = 320;
+
+const CARDINAL_OFFSETS = Object.freeze([
+  { dx: 1, dz: 0 },
+  { dx: -1, dz: 0 },
+  { dx: 0, dz: 1 },
+  { dx: 0, dz: -1 }
+]);
 
 const HAZARD_IDS = new Set([
   "minecraft:lava",
@@ -35,13 +43,6 @@ const HAZARD_IDS = new Set([
   "minecraft:wither_rose"
 ]);
 
-const CARDINALS = [
-  { dx: 1, dz: 0 },
-  { dx: -1, dz: 0 },
-  { dx: 0, dz: 1 },
-  { dx: 0, dz: -1 }
-];
-
 function isBotValid(bot) {
   if (!bot) return false;
   try {
@@ -53,111 +54,165 @@ function isBotValid(bot) {
   }
 }
 
-function isHazardBlock(block) {
+function getArgs(ctx, args) {
+  return args ?? ctx?.args ?? {};
+}
+
+function isHazardous(block) {
   if (!block) return true;
-  if (block.isLiquid) return true;
-  return HAZARD_IDS.has(block.typeId);
+  const id = block.typeId ?? "";
+  return Boolean(block.isLiquid || HAZARD_IDS.has(id));
 }
 
 function isDryPassable(block) {
   if (!block) return false;
-  if (isHazardBlock(block)) return false;
-  return Boolean(block.isAir || (!block.isSolid && !block.isLiquid));
+  if (isHazardous(block)) return false;
+  return Boolean(block.isAir || !block.isSolid);
 }
 
 function isSafeGround(block) {
   if (!block) return false;
-  if (isHazardBlock(block)) return false;
-  if (!block.isSolid) return false;
-  const id = block.typeId ?? "";
-  if (id.includes("leaves")) return false;
-  return true;
+  if (isHazardous(block)) return false;
+  return Boolean(block.isSolid);
 }
 
-function pickRandomCandidate(origin) {
-  const angle = Math.random() * Math.PI * 2;
-  const radius = MIN_DIST + Math.random() * (MAX_DIST - MIN_DIST);
-  return {
-    x: Math.floor(origin.x + Math.cos(angle) * radius),
-    y: Math.floor(origin.y),
-    z: Math.floor(origin.z + Math.sin(angle) * radius)
-  };
+function buildCandidates(origin, minDist, maxDist) {
+  const candidates = [];
+  const baseAngle = Math.random() * Math.PI * 2;
+  for (let i = 0; i < MAX_CANDIDATES; i++) {
+    const sector = (i / MAX_CANDIDATES) * Math.PI * 2;
+    const jitter = (Math.random() - 0.5) * 0.25;
+    const angle = baseAngle + sector + jitter;
+    const radius = minDist + Math.random() * (maxDist - minDist);
+    candidates.push({
+      x: Math.floor(origin.x + Math.cos(angle) * radius),
+      z: Math.floor(origin.z + Math.sin(angle) * radius)
+    });
+  }
+  return candidates;
 }
 
-/**
- * Evaluates one candidate column for a dry, solid surface with no adjacent water/lava/cliff.
- * Strictly capped to <= 24 block reads per tick and respects ctx.budget.
- */
-function inspectColumn(ctx, col) {
+function resetEval(state) {
+  state.evalStage = "column";
+  state.evalY = state.baseY + SCAN_UP;
+  state.airStreak = 0;
+  state.groundY = null;
+  state.neighborIndex = 0;
+  state.neighborDepth = 0;
+}
+
+function advanceCandidate(state) {
+  state.candidateIndex++;
+  resetEval(state);
+}
+
+function stepCandidateScan(ctx, state) {
+  if (ctx.budget?.canScan && !ctx.budget.canScan()) return null;
+
   let checks = 0;
+  let foundTarget = null;
 
-  const read = (x, y, z) => {
-    if (checks >= MAX_BLOCK_CHECKS_PER_TICK) return { deferred: true, block: null };
-    if (ctx.budget?.canScan?.() === false) return { deferred: true, block: null };
-    const block = getBlockSafe(ctx.dimension, { x, y, z });
-    checks++;
-    ctx.budget?.consumeScan?.(1);
-    return { deferred: false, block };
-  };
+  while (checks < MAX_BLOCK_CHECKS && state.candidateIndex < state.candidates.length) {
+    const col = state.candidates[state.candidateIndex];
 
-  // Sample vertical strip [baseY - 5 .. baseY + 5] (11 reads)
-  const minY = col.y - 5;
-  const maxY = col.y + 5;
-  const strip = new Map();
-
-  for (let y = maxY; y >= minY; y--) {
-    const r = read(col.x, y, col.z);
-    if (r.deferred) return { deferred: true, pos: null };
-    strip.set(y, r.block);
-  }
-
-  // Pick surface closest to bot's current elevation
-  let surfaceY = null;
-  let bestDelta = Infinity;
-
-  for (let y = minY; y <= maxY - 2; y++) {
-    const ground = strip.get(y);
-    const feet = strip.get(y + 1);
-    const head = strip.get(y + 2);
-    if (isSafeGround(ground) && isDryPassable(feet) && isDryPassable(head)) {
-      const delta = Math.abs(y - (col.y - 1));
-      if (delta < bestDelta) {
-        bestDelta = delta;
-        surfaceY = y;
+    if (state.evalStage === "column") {
+      if (state.evalY < state.baseY - SCAN_DOWN) {
+        advanceCandidate(state);
+        continue;
       }
+
+      const block = getBlockSafe(ctx.dimension, { x: col.x, y: state.evalY, z: col.z });
+      checks++;
+
+      if (!block) {
+        advanceCandidate(state);
+        continue;
+      }
+
+      if (isDryPassable(block)) {
+        state.airStreak++;
+        state.evalY--;
+      } else if (isSafeGround(block) && state.airStreak >= 2) {
+        state.groundY = state.evalY;
+        state.evalStage = "neighbors";
+        state.neighborIndex = 0;
+        state.neighborDepth = 0;
+      } else {
+        // Liquid, hazard, or solid ceiling without enough headroom
+        state.airStreak = 0;
+        state.evalY--;
+      }
+      continue;
     }
-  }
 
-  if (surfaceY === null) return { deferred: false, pos: null };
+    // Verify 4 cardinal neighbors: no adjacent lava/water/hazard and no 3+ block cliff drop
+    if (state.evalStage === "neighbors") {
+      if (state.neighborIndex >= CARDINAL_OFFSETS.length) {
+        foundTarget = {
+          x: col.x + 0.5,
+          y: state.groundY + 1,
+          z: col.z + 0.5
+        };
+        advanceCandidate(state);
+        break;
+      }
 
-  // Check 4 cardinal neighbors for water/lava/fire and >= 3-block cliff drops (max 12 reads)
-  for (const { dx, dz } of CARDINALS) {
-    const nx = col.x + dx;
-    const nz = col.z + dz;
+      const off = CARDINAL_OFFSETS[state.neighborIndex];
+      const nx = col.x + off.dx;
+      const nz = col.z + off.dz;
+      const gy = state.groundY;
 
-    const r0 = read(nx, surfaceY, nz);
-    if (r0.deferred) return { deferred: true, pos: null };
-    if (!r0.block || isHazardBlock(r0.block)) return { deferred: false, pos: null };
-
-    if (!r0.block.isSolid) {
-      const r1 = read(nx, surfaceY - 1, nz);
-      if (r1.deferred) return { deferred: true, pos: null };
-      if (!r1.block || isHazardBlock(r1.block)) return { deferred: false, pos: null };
-
-      if (!r1.block.isSolid) {
-        const r2 = read(nx, surfaceY - 2, nz);
-        if (r2.deferred) return { deferred: true, pos: null };
-        if (!r2.block || isHazardBlock(r2.block) || !r2.block.isSolid) {
-          return { deferred: false, pos: null };
+      if (state.neighborDepth === 0) {
+        // Check head/feet level at neighbor for lava/water
+        const side = getBlockSafe(ctx.dimension, { x: nx, y: gy + 1, z: nz });
+        checks++;
+        if (!side || isHazardous(side)) {
+          advanceCandidate(state);
+          continue;
         }
+        state.neighborDepth = 1;
+      } else if (state.neighborDepth === 1) {
+        const level = getBlockSafe(ctx.dimension, { x: nx, y: gy, z: nz });
+        checks++;
+        if (!level || isHazardous(level)) {
+          advanceCandidate(state);
+          continue;
+        }
+        if (level.isSolid) {
+          state.neighborIndex++;
+          state.neighborDepth = 0;
+        } else {
+          state.neighborDepth = 2;
+        }
+      } else if (state.neighborDepth === 2) {
+        const drop1 = getBlockSafe(ctx.dimension, { x: nx, y: gy - 1, z: nz });
+        checks++;
+        if (!drop1 || isHazardous(drop1)) {
+          advanceCandidate(state);
+          continue;
+        }
+        if (drop1.isSolid) {
+          state.neighborIndex++;
+          state.neighborDepth = 0;
+        } else {
+          state.neighborDepth = 3;
+        }
+      } else {
+        const drop2 = getBlockSafe(ctx.dimension, { x: nx, y: gy - 2, z: nz });
+        checks++;
+        if (!drop2 || isHazardous(drop2) || !drop2.isSolid) {
+          // Drop >= 3 blocks (cliff) or hazardous floor
+          advanceCandidate(state);
+          continue;
+        }
+        state.neighborIndex++;
+        state.neighborDepth = 0;
       }
     }
   }
 
-  return {
-    deferred: false,
-    pos: { x: col.x + 0.5, y: surfaceY + 1, z: col.z + 0.5 }
-  };
+  if (checks > 0) ctx.budget?.consumeScan?.(checks);
+  return foundTarget;
 }
 
 export default defineSkill({
@@ -166,117 +221,113 @@ export default defineSkill({
   priority: SkillPriority.IDLE,
   interruptible: true,
   isReflex: false,
-  description: "Finds a safe dry surface block 12-28 blocks away (avoiding water, lava, and cliffs) and walks there.",
+  description: "Picks a safe dry surface block 12-28 blocks away (avoiding lava, water, and cliffs) and walks there.",
 
   canRun(ctx) {
     return isBotValid(ctx?.bot);
   },
 
-  start(ctx) {
+  start(ctx, args) {
+    const eff = getArgs(ctx, args);
     const state = ctx.skillState;
+    const minDist = Number.isFinite(eff.minDist) && eff.minDist > 0 ? eff.minDist : DEFAULT_MIN_DIST;
+    const maxDist =
+      Number.isFinite(eff.maxDist) && eff.maxDist >= minDist ? eff.maxDist : DEFAULT_MAX_DIST;
+
+    const origin = isBotValid(ctx?.bot) ? floorPos(ctx.bot.location) : { x: 0, y: 64, z: 0 };
+    state.baseY = origin.y;
+    state.candidates = buildCandidates(origin, minDist, maxDist);
+    state.candidateIndex = 0;
+    resetEval(state);
+
     state.phase = "scan";
-    state.origin = isBotValid(ctx?.bot) ? floorPos(ctx.bot.location) : null;
-    state.candidate = null;
-    state.attempts = 0;
-    state.retries = 0;
     state.targetPos = null;
     state.walkStartTick = ctx.tick;
-    state.lastNavTick = -999;
+    state.lastNavTick = ctx.tick;
     state.lastProgressTick = ctx.tick;
-    state.lastPos = null;
+    state.lastProgressPos = isBotValid(ctx?.bot) ? { ...ctx.bot.location } : null;
     state.stallCount = 0;
+    state.repicks = 0;
   },
 
   tick(ctx) {
     if (!isBotValid(ctx?.bot)) return SkillResult.failed("bot_invalid");
 
     const state = ctx.skillState;
-    const bot = ctx.bot;
-    const botPos = bot.location;
 
     if (state.phase === "scan") {
-      if (!state.origin) state.origin = floorPos(botPos);
+      const target = stepCandidateScan(ctx, state);
+      if (target) {
+        lookAtPos(ctx, target);
+        const nav = navigateTo(ctx, target, 1.0);
+        const blocked =
+          !nav || (nav.isFullPath === false && (!Array.isArray(nav.path) || nav.path.length === 0));
 
-      if (state.attempts >= MAX_CANDIDATES) {
+        if (!blocked) {
+          state.targetPos = target;
+          state.phase = "walk";
+          state.walkStartTick = ctx.tick;
+          state.lastNavTick = ctx.tick;
+          state.lastProgressTick = ctx.tick;
+          state.lastProgressPos = { ...ctx.bot.location };
+          state.stallCount = 0;
+          return SkillResult.running();
+        }
+      }
+
+      if (state.candidateIndex >= state.candidates.length) {
         return SkillResult.failed("no_safe_spot");
       }
-
-      if (!state.candidate) {
-        state.candidate = pickRandomCandidate(state.origin);
-      }
-
-      const result = inspectColumn(ctx, state.candidate);
-      if (result.deferred) {
-        return SkillResult.running();
-      }
-
-      state.attempts++;
-      state.candidate = null;
-
-      if (result.pos) {
-        state.targetPos = result.pos;
-        state.phase = "walk";
-        state.walkStartTick = ctx.tick;
-        state.lastNavTick = -999;
-        state.lastProgressTick = ctx.tick;
-        state.lastPos = { x: botPos.x, y: botPos.y, z: botPos.z };
-        state.stallCount = 0;
-      }
-
       return SkillResult.running();
     }
 
-    // Walking phase
-    const target = state.targetPos;
-    if (!target) {
-      state.phase = "scan";
-      return SkillResult.running();
+    // Phase: walk to chosen safe surface block
+    let botPos;
+    try {
+      botPos = ctx.bot.location;
+    } catch {
+      return SkillResult.failed("bot_invalid");
     }
 
-    const d = dist(botPos, target);
-    if (d <= ARRIVE_RANGE) {
+    if (dist(botPos, state.targetPos) <= ARRIVE_RANGE) {
       stopMoving(ctx);
-      return SkillResult.success("explored_area");
+      return SkillResult.success("explored");
     }
-
-    const retryOrFail = () => {
-      stopMoving(ctx);
-      if (state.retries < MAX_RETRIES && state.attempts < MAX_CANDIDATES) {
-        state.retries++;
-        state.targetPos = null;
-        state.phase = "scan";
-        return SkillResult.running();
-      }
-      return SkillResult.failed("path_blocked");
-    };
 
     if (ctx.tick - state.walkStartTick >= WALK_TIMEOUT_TICKS) {
-      return retryOrFail();
+      stopMoving(ctx);
+      return SkillResult.failed("path_blocked");
     }
 
     if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
-      lookAtPos(ctx, target);
-      const nav = navigateTo(ctx, target, 0.95);
-      if (!nav) {
-        moveDirectTo(ctx, target, 0.95);
-      }
+      navigateTo(ctx, state.targetPos, 1.0);
       state.lastNavTick = ctx.tick;
     }
 
-    if (ctx.tick - state.lastProgressTick >= PROGRESS_WINDOW_TICKS) {
-      const moved = state.lastPos ? dist(botPos, state.lastPos) : 1;
-      if (moved < 0.4) {
-        state.stallCount++;
-        try {
-          bot.jump();
-        } catch {}
-        if (state.stallCount >= 2) {
-          return retryOrFail();
-        }
-      } else {
+    if (ctx.tick - state.lastProgressTick >= STALL_CHECK_TICKS) {
+      const moved = state.lastProgressPos ? dist(botPos, state.lastProgressPos) : 0;
+      if (moved >= 0.5) {
         state.stallCount = 0;
+      } else {
+        state.stallCount++;
+        if (state.stallCount >= MAX_STALL_COUNT) {
+          stopMoving(ctx);
+          if (state.repicks < 1 && state.candidateIndex < state.candidates.length) {
+            state.repicks++;
+            state.targetPos = null;
+            state.phase = "scan";
+            return SkillResult.running();
+          }
+          return SkillResult.failed("path_blocked");
+        }
+        try {
+          ctx.bot.jump();
+        } catch {}
+        navigateTo(ctx, state.targetPos, 1.0);
+        state.lastNavTick = ctx.tick;
       }
-      state.lastPos = { x: botPos.x, y: botPos.y, z: botPos.z };
+
+      state.lastProgressPos = { x: botPos.x, y: botPos.y, z: botPos.z };
       state.lastProgressTick = ctx.tick;
     }
 

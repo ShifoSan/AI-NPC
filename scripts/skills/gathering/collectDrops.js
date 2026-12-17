@@ -1,8 +1,6 @@
 import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js";
 import {
   dist,
-  distSq,
-  floorPos,
   getBlockSafe,
   lookAtPos,
   moveDirectTo,
@@ -11,12 +9,12 @@ import {
 } from "../../core/primitives.js";
 
 const DEFAULT_RADIUS = 14;
-const MAX_BLOCK_CHECKS_PER_TICK = 24;
-const NAV_REFRESH_TICKS = 10;
-const ITEM_TIMEOUT_TICKS = 100;
-const OVERALL_TIMEOUT_TICKS = 400;
-const CLOSE_STUCK_TICKS = 24;
-const PROGRESS_WINDOW_TICKS = 40;
+const DEFAULT_TIMEOUT_TICKS = 300;
+const MAX_BLOCK_CHECKS = 24;
+const NAV_REFRESH_TICKS = 15;
+const STALL_CHECK_TICKS = 25;
+const MAX_STALL_COUNT = 3;
+const STAND_GIVEUP_TICKS = 20;
 
 const HAZARD_IDS = new Set([
   "minecraft:lava",
@@ -39,47 +37,81 @@ function isEntityValid(entity) {
   }
 }
 
-function readBlockBudgeted(ctx, pos, tracker) {
-  if (tracker.checks >= MAX_BLOCK_CHECKS_PER_TICK) return { ok: false, block: null };
-  if (ctx.budget?.canScan?.() === false) return { ok: false, block: null };
-  const block = getBlockSafe(ctx.dimension, pos);
-  tracker.checks++;
-  ctx.budget?.consumeScan?.(1);
-  return { ok: true, block };
+function getArgs(ctx, args) {
+  return args ?? ctx?.args ?? {};
 }
 
-function checkItemHazard(ctx, itemPos, tracker) {
-  const p = floorPos(itemPos);
-  const r1 = readBlockBudgeted(ctx, p, tracker);
-  if (!r1.ok) return { deferred: true, unsafe: false };
-  if (r1.block && HAZARD_IDS.has(r1.block.typeId)) return { deferred: false, unsafe: true };
+function isDropInHazard(ctx, dropPos) {
+  const atBlock = getBlockSafe(ctx.dimension, dropPos);
+  const belowBlock = getBlockSafe(ctx.dimension, {
+    x: dropPos.x,
+    y: dropPos.y - 0.5,
+    z: dropPos.z
+  });
 
-  const r2 = readBlockBudgeted(ctx, { x: p.x, y: p.y - 1, z: p.z }, tracker);
-  if (!r2.ok) return { deferred: true, unsafe: false };
-  if (r2.block && HAZARD_IDS.has(r2.block.typeId)) return { deferred: false, unsafe: true };
-
-  return { deferred: false, unsafe: false };
+  if (atBlock && HAZARD_IDS.has(atBlock.typeId)) return true;
+  if (belowBlock && HAZARD_IDS.has(belowBlock.typeId)) return true;
+  return false;
 }
 
-function queryNearbyItems(ctx, radius) {
+function findNextSafeDrop(ctx, state) {
+  if (ctx.budget?.canScan && !ctx.budget.canScan()) return { waiting: true, entity: null };
+
+  let items;
   try {
-    const botPos = ctx.bot.location;
-    const entities = ctx.dimension?.getEntities?.({
-      location: botPos,
-      maxDistance: radius,
-      type: "minecraft:item"
-    }) ?? [];
-    return entities
-      .filter((e) => isEntityValid(e))
-      .sort((a, b) => distSq(botPos, a.location) - distSq(botPos, b.location));
+    items = ctx.dimension.getEntities({
+      type: "minecraft:item",
+      location: ctx.bot.location,
+      maxDistance: state.radius
+    });
   } catch {
-    return [];
+    return { waiting: false, entity: null };
   }
-}
 
-function getRadius(ctx, args) {
-  const opts = args ?? ctx?.args ?? {};
-  return Math.max(1, Number.isFinite(opts.radius) ? opts.radius : DEFAULT_RADIUS);
+  if (!items || items.length === 0) return { waiting: false, entity: null };
+
+  const botPos = ctx.bot.location;
+  const candidates = [];
+  for (const item of items) {
+    if (!isEntityValid(item)) continue;
+    if (state.skippedIds.has(item.id)) continue;
+    try {
+      const d = dist(botPos, item.location);
+      if (d <= state.radius) {
+        candidates.push({ item, d });
+      }
+    } catch {}
+  }
+
+  candidates.sort((a, b) => a.d - b.d);
+
+  let checks = 0;
+  let chosen = null;
+
+  for (const c of candidates) {
+    if (checks + 2 > MAX_BLOCK_CHECKS) break;
+    let loc;
+    try {
+      loc = c.item.location;
+    } catch {
+      continue;
+    }
+
+    const unsafe = isDropInHazard(ctx, loc);
+    checks += 2;
+
+    if (unsafe) {
+      state.skippedIds.add(c.item.id);
+      state.sawSkipped = true;
+      continue;
+    }
+
+    chosen = c.item;
+    break;
+  }
+
+  if (checks > 0) ctx.budget?.consumeScan?.(checks);
+  return { waiting: false, entity: chosen };
 }
 
 export default defineSkill({
@@ -88,198 +120,150 @@ export default defineSkill({
   priority: SkillPriority.SURVIVAL,
   interruptible: true,
   isReflex: false,
-  description: "Queries nearby minecraft:item entities within args.radius (default 14), skips items in lava or fire, and walks over them.",
+  description: "Queries nearby minecraft:item entities within args.radius (default 14), skips drops in lava/fire, and walks over them to pick up.",
 
-  canRun(ctx, args = {}) {
-    if (!isEntityValid(ctx?.bot)) return false;
-    const radius = getRadius(ctx, args);
-    return queryNearbyItems(ctx, radius).length > 0;
+  canRun(ctx) {
+    return isEntityValid(ctx?.bot);
   },
 
-  start(ctx, args = {}) {
+  start(ctx, args) {
+    const eff = getArgs(ctx, args);
     const state = ctx.skillState;
-    state.radius = getRadius(ctx, args);
+
+    state.radius =
+      Number.isFinite(eff.radius) && eff.radius > 0 ? eff.radius : DEFAULT_RADIUS;
+    state.timeoutTicks =
+      Number.isFinite(eff.timeoutTicks) && eff.timeoutTicks > 0
+        ? eff.timeoutTicks
+        : DEFAULT_TIMEOUT_TICKS;
     state.startTick = ctx.tick;
     state.collected = 0;
-    state.fullBlocked = 0;
+    state.sawSkipped = false;
     state.skippedIds = new Set();
-    state.currentItem = null;
-    state.itemStartTick = ctx.tick;
+
+    state.currentDrop = null;
     state.lastNavTick = -999;
-    state.lastHazardTick = -999;
     state.lastProgressTick = ctx.tick;
-    state.lastBotPos = isEntityValid(ctx?.bot) ? { ...ctx.bot.location } : null;
-    state.closeTicks = 0;
-    state.pendingScan = [];
-    state.scanIdx = 0;
+    state.lastProgressPos = isEntityValid(ctx?.bot) ? { ...ctx.bot.location } : null;
+    state.stallCount = 0;
+    state.standTicks = 0;
   },
 
-  tick(ctx, args = {}) {
+  tick(ctx) {
     if (!isEntityValid(ctx?.bot)) return SkillResult.failed("bot_invalid");
 
     const state = ctx.skillState;
-    if (!Number.isFinite(state.radius)) {
-      state.radius = getRadius(ctx, args);
-      state.startTick = ctx.tick;
-      state.collected = 0;
-      state.fullBlocked = 0;
-      state.skippedIds = new Set();
-      state.pendingScan = [];
-      state.scanIdx = 0;
-    }
 
-    const bot = ctx.bot;
-    const botPos = bot.location;
-    const tracker = { checks: 0 };
-
-    const finish = () => {
+    if (ctx.tick - state.startTick >= state.timeoutTicks) {
       stopMoving(ctx);
-      if (state.collected > 0) {
-        return SkillResult.success(`collected ${state.collected} drop(s)`);
-      }
-      if (state.fullBlocked > 0) {
-        return SkillResult.failed("inventory_full");
-      }
-      return SkillResult.failed("no_safe_drops");
-    };
-
-    if (ctx.tick - state.startTick >= OVERALL_TIMEOUT_TICKS) {
-      return finish();
+      return state.collected > 0
+        ? SkillResult.success(`collected ${state.collected} drops`)
+        : SkillResult.failed("collect_timeout");
     }
 
-    // Track and walk over active item drop
-    if (state.currentItem) {
-      if (!isEntityValid(state.currentItem)) {
-        state.collected++;
-        state.currentItem = null;
-        state.pendingScan = [];
-        state.scanIdx = 0;
-        return SkillResult.running();
-      }
+    // Count item as collected once the tracked entity disappears
+    if (state.currentDrop && !isEntityValid(state.currentDrop)) {
+      state.collected++;
+      state.currentDrop = null;
+      state.standTicks = 0;
+      state.stallCount = 0;
+    }
 
-      let itemPos;
-      try {
-        itemPos = state.currentItem.location;
-      } catch {
-        state.currentItem = null;
-        return SkillResult.running();
-      }
+    if (!state.currentDrop) {
+      const next = findNextSafeDrop(ctx, state);
+      if (next.waiting) return SkillResult.running();
 
-      const d = dist(botPos, itemPos);
-
-      // Re-check periodically in case item slid into lava or fire
-      if (ctx.tick - state.lastHazardTick >= 10) {
-        const hz = checkItemHazard(ctx, itemPos, tracker);
-        if (!hz.deferred) {
-          state.lastHazardTick = ctx.tick;
-          if (hz.unsafe) {
-            state.skippedIds.add(state.currentItem.id);
-            state.currentItem = null;
-            return SkillResult.running();
-          }
+      if (!next.entity) {
+        stopMoving(ctx);
+        if (state.collected > 0) {
+          return SkillResult.success(`collected ${state.collected} drops`);
         }
+        return state.sawSkipped
+          ? SkillResult.failed("drops_unreachable")
+          : SkillResult.failed("no_drops");
       }
 
-      if (d > state.radius + 4) {
-        state.skippedIds.add(state.currentItem.id);
-        state.currentItem = null;
+      state.currentDrop = next.entity;
+      state.lastNavTick = -999;
+      state.lastProgressTick = ctx.tick;
+      state.lastProgressPos = { ...ctx.bot.location };
+      state.stallCount = 0;
+      state.standTicks = 0;
+    }
+
+    let botPos;
+    let dropPos;
+    try {
+      botPos = ctx.bot.location;
+      dropPos = state.currentDrop.location;
+    } catch {
+      state.currentDrop = null;
+      return SkillResult.running();
+    }
+
+    // Re-verify drop has not drifted into lava or fire
+    if (ctx.tick % 10 === 0 && (!ctx.budget?.canScan || ctx.budget.canScan())) {
+      const unsafe = isDropInHazard(ctx, dropPos);
+      ctx.budget?.consumeScan?.(2);
+      if (unsafe) {
+        state.skippedIds.add(state.currentDrop.id);
+        state.sawSkipped = true;
+        state.currentDrop = null;
+        stopMoving(ctx);
         return SkillResult.running();
       }
+    }
 
-      // Standing directly on top of item without picking it up -> inventory likely full
-      if (d <= 1.5) {
-        state.closeTicks++;
-        if (state.closeTicks >= CLOSE_STUCK_TICKS) {
-          state.skippedIds.add(state.currentItem.id);
-          state.fullBlocked++;
-          state.currentItem = null;
-          return SkillResult.running();
-        }
+    const d = dist(botPos, dropPos);
+    if (d <= 1.25) {
+      lookAtPos(ctx, dropPos);
+      moveDirectTo(ctx, dropPos, 1.0);
+      state.standTicks++;
+      if (state.standTicks >= STAND_GIVEUP_TICKS) {
+        // Inventory likely full or item stuck in geometry
+        state.skippedIds.add(state.currentDrop.id);
+        state.sawSkipped = true;
+        state.currentDrop = null;
+        state.standTicks = 0;
+      }
+      return SkillResult.running();
+    }
+
+    state.standTicks = 0;
+
+    if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
+      lookAtPos(ctx, dropPos);
+      const nav = navigateTo(ctx, dropPos, 1.1);
+      if (!nav && d <= 4.0) {
+        moveDirectTo(ctx, dropPos, 1.1);
+      }
+      state.lastNavTick = ctx.tick;
+    }
+
+    if (ctx.tick - state.lastProgressTick >= STALL_CHECK_TICKS) {
+      const moved = state.lastProgressPos ? dist(botPos, state.lastProgressPos) : 0;
+      if (moved >= 0.4) {
+        state.stallCount = 0;
       } else {
-        state.closeTicks = 0;
-      }
-
-      if (ctx.tick - state.itemStartTick >= ITEM_TIMEOUT_TICKS) {
-        state.skippedIds.add(state.currentItem.id);
-        state.currentItem = null;
-        return SkillResult.running();
-      }
-
-      if (ctx.tick - state.lastProgressTick >= PROGRESS_WINDOW_TICKS) {
-        if (state.lastBotPos && dist(botPos, state.lastBotPos) < 0.35 && d > 1.6) {
-          state.skippedIds.add(state.currentItem.id);
-          state.currentItem = null;
+        state.stallCount++;
+        if (state.stallCount >= MAX_STALL_COUNT) {
+          state.skippedIds.add(state.currentDrop.id);
+          state.sawSkipped = true;
+          state.currentDrop = null;
+          stopMoving(ctx);
           return SkillResult.running();
         }
-        state.lastBotPos = { x: botPos.x, y: botPos.y, z: botPos.z };
-        state.lastProgressTick = ctx.tick;
-      }
-
-      if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS || d <= 2.5) {
-        lookAtPos(ctx, itemPos);
-        if (d <= 3.0) {
-          moveDirectTo(ctx, itemPos, 1.1);
-        } else {
-          const nav = navigateTo(ctx, itemPos, 1.1);
-          if (!nav) moveDirectTo(ctx, itemPos, 1.1);
-        }
+        try {
+          ctx.bot.jump();
+        } catch {}
+        navigateTo(ctx, dropPos, 1.1);
         state.lastNavTick = ctx.tick;
       }
-
-      return SkillResult.running();
-    }
-
-    // Acquire next safe item drop (budget-capped hazard checks)
-    if (state.pendingScan.length === 0) {
-      state.pendingScan = queryNearbyItems(ctx, state.radius).filter(
-        (e) => !state.skippedIds.has(e.id)
-      );
-      state.scanIdx = 0;
-
-      if (state.pendingScan.length === 0) {
-        return finish();
-      }
-    }
-
-    while (state.scanIdx < state.pendingScan.length) {
-      const candidate = state.pendingScan[state.scanIdx];
-      if (!isEntityValid(candidate) || state.skippedIds.has(candidate.id)) {
-        state.scanIdx++;
-        continue;
-      }
-
-      let itemPos;
-      try {
-        itemPos = candidate.location;
-      } catch {
-        state.scanIdx++;
-        continue;
-      }
-
-      const hz = checkItemHazard(ctx, itemPos, tracker);
-      if (hz.deferred) return SkillResult.running();
-
-      state.scanIdx++;
-      if (hz.unsafe) {
-        state.skippedIds.add(candidate.id);
-        continue;
-      }
-
-      state.currentItem = candidate;
-      state.itemStartTick = ctx.tick;
-      state.lastNavTick = -999;
-      state.lastHazardTick = ctx.tick;
+      state.lastProgressPos = { ...botPos };
       state.lastProgressTick = ctx.tick;
-      state.lastBotPos = { x: botPos.x, y: botPos.y, z: botPos.z };
-      state.closeTicks = 0;
-      state.pendingScan = [];
-      state.scanIdx = 0;
-      return SkillResult.running();
     }
 
-    state.pendingScan = [];
-    state.scanIdx = 0;
-    return finish();
+    return SkillResult.running();
   },
 
   stop(ctx) {

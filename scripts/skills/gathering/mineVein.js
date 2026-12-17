@@ -2,7 +2,6 @@ import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js
 import {
   breakBlockAt,
   dist,
-  distSq,
   equipBestTool,
   floorPos,
   getBlockSafe,
@@ -13,16 +12,16 @@ import {
   stopMoving
 } from "../../core/primitives.js";
 
-const SCAN_RADIUS = 20;
 const DEFAULT_COUNT = 16;
-const MAX_BLOCK_CHECKS_PER_TICK = 24;
-const BREAK_REACH = 4.2;
+const SCAN_RADIUS = 20;
+const MAX_BLOCK_CHECKS = 24;
+const REACH_DIST = 4.6;
+const APPROACH_RANGE = 3.5;
 const BREAK_TIMEOUT_TICKS = 140;
-const APPROACH_TIMEOUT_TICKS = 110;
-const SWEEP_RADIUS = 6;
-const SWEEP_DURATION_TICKS = 45;
+const NAV_REFRESH_TICKS = 18;
+const STALL_CHECK_TICKS = 25;
 
-const RESOURCE_CONFIG = Object.freeze({
+const RESOURCES = Object.freeze({
   stone: {
     blocks: new Set([
       "minecraft:stone",
@@ -31,26 +30,31 @@ const RESOURCE_CONFIG = Object.freeze({
       "minecraft:cobbled_deepslate"
     ]),
     tool: "pickaxe",
-    minTier: 1
+    requireTool: true,
+    minTier: 0
   },
   coal: {
     blocks: new Set(["minecraft:coal_ore", "minecraft:deepslate_coal_ore"]),
     tool: "pickaxe",
-    minTier: 1
+    requireTool: true,
+    minTier: 0
   },
   iron: {
     blocks: new Set(["minecraft:iron_ore", "minecraft:deepslate_iron_ore"]),
     tool: "pickaxe",
-    minTier: 2
+    requireTool: true,
+    minTier: 1
   },
   copper: {
     blocks: new Set(["minecraft:copper_ore", "minecraft:deepslate_copper_ore"]),
     tool: "pickaxe",
-    minTier: 2
+    requireTool: true,
+    minTier: 1
   },
   sand: {
     blocks: new Set(["minecraft:sand", "minecraft:red_sand"]),
     tool: "shovel",
+    requireTool: false,
     minTier: 0
   },
   dirt: {
@@ -58,145 +62,214 @@ const RESOURCE_CONFIG = Object.freeze({
       "minecraft:dirt",
       "minecraft:grass_block",
       "minecraft:coarse_dirt",
-      "minecraft:rooted_dirt"
+      "minecraft:rooted_dirt",
+      "minecraft:podzol"
     ]),
     tool: "shovel",
+    requireTool: false,
     minTier: 0
   }
 });
 
 const TIER_RANK = Object.freeze({
-  netherite: 5,
-  diamond: 4,
-  iron: 3,
-  stone: 2,
-  golden: 1,
-  wooden: 1
+  wooden: 0,
+  golden: 0,
+  stone: 1,
+  iron: 2,
+  diamond: 3,
+  netherite: 4
 });
 
 const LAVA_IDS = new Set(["minecraft:lava", "minecraft:flowing_lava"]);
-const ITEM_HAZARD_IDS = new Set([
-  "minecraft:lava",
-  "minecraft:flowing_lava",
-  "minecraft:fire",
-  "minecraft:soul_fire",
-  "minecraft:campfire",
-  "minecraft:soul_campfire",
-  "minecraft:magma"
-]);
 
-const CARDINALS_3D = [
+const NEIGHBORS_6 = Object.freeze([
   { dx: 1, dy: 0, dz: 0 },
   { dx: -1, dy: 0, dz: 0 },
   { dx: 0, dy: 1, dz: 0 },
   { dx: 0, dy: -1, dz: 0 },
   { dx: 0, dy: 0, dz: 1 },
   { dx: 0, dy: 0, dz: -1 }
-];
+]);
 
-const SCAN_PASSES = [
-  [0, 1, -1, 2, -2],
-  [3, -3, 4, -4, 5, -5, 6, -6]
-];
+const DY_PASSES = Object.freeze([
+  0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, -7, 7, -8, 8
+]);
 
-function isEntityValid(entity) {
-  if (!entity) return false;
-  try {
-    if (typeof entity.isValid === "function") return entity.isValid();
-    if (typeof entity.isValid === "boolean") return entity.isValid;
-    return Boolean(entity.location);
-  } catch {
-    return false;
+const RING_OFFSETS = (() => {
+  const list = [{ dx: 0, dz: 0 }];
+  for (let r = 1; r <= SCAN_RADIUS; r++) {
+    for (let dx = -r; dx <= r; dx++) {
+      for (let dz = -r; dz <= r; dz++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+        list.push({ dx, dz });
+      }
+    }
   }
-}
+  return list;
+})();
 
 function posKey(p) {
   return `${p.x},${p.y},${p.z}`;
 }
 
-function normalizeResource(raw) {
-  if (typeof raw !== "string") return null;
-  const key = raw.trim().toLowerCase();
-  return RESOURCE_CONFIG[key] ? key : null;
-}
-
-function getToolTierRank(toolId) {
-  if (!toolId) return 0;
-  for (const [tier, rank] of Object.entries(TIER_RANK)) {
-    if (toolId.startsWith(`minecraft:${tier}_`)) return rank;
+function isBotValid(bot) {
+  if (!bot) return false;
+  try {
+    if (typeof bot.isValid === "function") return bot.isValid();
+    if (typeof bot.isValid === "boolean") return bot.isValid;
+    return Boolean(bot.location);
+  } catch {
+    return false;
   }
-  return 0;
 }
 
-function ringOffset(r, idx) {
-  const sideLen = 2 * r;
-  const side = Math.floor(idx / sideLen);
-  const offset = idx % sideLen;
-  if (side === 0) return { dx: -r + offset, dz: -r };
-  if (side === 1) return { dx: r, dz: -r + offset };
-  if (side === 2) return { dx: r - offset, dz: r };
-  return { dx: -r, dz: r - offset };
+function getArgs(ctx, args) {
+  return args ?? ctx?.args ?? {};
 }
 
-function readBlockBudgeted(ctx, pos, tracker) {
-  if (tracker.checks >= MAX_BLOCK_CHECKS_PER_TICK) return { ok: false, block: null };
-  if (ctx.budget?.canScan?.() === false) return { ok: false, block: null };
-  const block = getBlockSafe(ctx.dimension, pos);
-  tracker.checks++;
-  ctx.budget?.consumeScan?.(1);
-  return { ok: true, block };
+function getEyePos(botPos) {
+  return { x: botPos.x, y: botPos.y + 1.62, z: botPos.z };
 }
 
-function isLavaAdjacent(ctx, pos, tracker) {
-  // Reserve 6 reads for all face neighbors so result is atomic within budget
-  if (tracker.checks + 6 > MAX_BLOCK_CHECKS_PER_TICK) {
-    return { deferred: true, unsafe: false };
+function blockCenter(p) {
+  return { x: p.x + 0.5, y: p.y + 0.5, z: p.z + 0.5 };
+}
+
+function getToolTierRank(itemId) {
+  if (!itemId) return -1;
+  const bare = itemId.replace(/^minecraft:/, "");
+  const tier = bare.split("_")[0];
+  return TIER_RANK[tier] ?? -1;
+}
+
+function ensureResourceTool(bot, spec) {
+  const equipped = equipBestTool(bot, spec.tool);
+  if (!equipped) {
+    return spec.requireTool ? { ok: false, reason: `no_${spec.tool}` } : { ok: true };
   }
-  for (const off of CARDINALS_3D) {
-    const r = readBlockBudgeted(
-      ctx,
-      { x: pos.x + off.dx, y: pos.y + off.dy, z: pos.z + off.dz },
-      tracker
-    );
-    if (!r.ok) return { deferred: true, unsafe: false };
-    if (!r.block || LAVA_IDS.has(r.block.typeId)) {
-      return { deferred: false, unsafe: true };
+  if (spec.requireTool && getToolTierRank(equipped) < spec.minTier) {
+    return { ok: false, reason: "pickaxe_tier_too_low" };
+  }
+  return { ok: true };
+}
+
+function isBlockUnderFeet(botPos, blockPos) {
+  const feet = floorPos(botPos);
+  return blockPos.x === feet.x && blockPos.z === feet.z && blockPos.y === feet.y - 1;
+}
+
+function checkLavaAdjacent(ctx, pos) {
+  let checks = 0;
+  for (const n of NEIGHBORS_6) {
+    const neighbor = getBlockSafe(ctx.dimension, {
+      x: pos.x + n.dx,
+      y: pos.y + n.dy,
+      z: pos.z + n.dz
+    });
+    checks++;
+    if (!neighbor || LAVA_IDS.has(neighbor.typeId)) {
+      return { unsafe: true, checks };
     }
   }
-  return { deferred: false, unsafe: false };
+  return { unsafe: false, checks };
 }
 
-function isItemInHazard(ctx, itemPos, tracker) {
-  const p = floorPos(itemPos);
-  const r1 = readBlockBudgeted(ctx, p, tracker);
-  if (!r1.ok) return { deferred: true, unsafe: false };
-  if (r1.block && ITEM_HAZARD_IDS.has(r1.block.typeId)) return { deferred: false, unsafe: true };
+function stepResourceScan(ctx, state) {
+  if (ctx.budget?.canScan && !ctx.budget.canScan()) return null;
 
-  const r2 = readBlockBudgeted(ctx, { x: p.x, y: p.y - 1, z: p.z }, tracker);
-  if (!r2.ok) return { deferred: true, unsafe: false };
-  if (r2.block && ITEM_HAZARD_IDS.has(r2.block.typeId)) return { deferred: false, unsafe: true };
+  const spec = RESOURCES[state.resource];
+  let checks = 0;
+  let found = null;
 
-  return { deferred: false, unsafe: false };
+  // Reserve room for 6-neighbor lava check when a match is found
+  while (checks + 7 <= MAX_BLOCK_CHECKS && state.scanPass < DY_PASSES.length) {
+    if (state.scanRingIdx >= RING_OFFSETS.length) {
+      state.scanPass++;
+      state.scanRingIdx = 0;
+      continue;
+    }
+
+    const off = RING_OFFSETS[state.scanRingIdx++];
+    const p = {
+      x: state.scanOrigin.x + off.dx,
+      y: state.scanOrigin.y + DY_PASSES[state.scanPass],
+      z: state.scanOrigin.z + off.dz
+    };
+
+    const key = posKey(p);
+    if (state.skippedKeys.has(key)) continue;
+
+    const block = getBlockSafe(ctx.dimension, p);
+    checks++;
+
+    if (!block || !spec.blocks.has(block.typeId)) continue;
+
+    if (isBlockUnderFeet(ctx.bot.location, p)) {
+      state.skippedKeys.add(key);
+      continue;
+    }
+
+    const lavaCheck = checkLavaAdjacent(ctx, p);
+    checks += lavaCheck.checks;
+    if (lavaCheck.unsafe) {
+      state.skippedKeys.add(key);
+      continue;
+    }
+
+    found = p;
+    break;
+  }
+
+  if (checks > 0) ctx.budget?.consumeScan?.(checks);
+  return found;
 }
 
-function initScan(ctx, state) {
-  state.phase = "scan";
-  state.scanOrigin = floorPos(ctx.bot.location);
-  state.scanPass = 0;
-  state.scanR = 1;
-  state.scanPerimIdx = 0;
-  state.scanYIdx = 0;
-}
+function stepTraceVein(ctx, state) {
+  if (ctx.budget?.canScan && !ctx.budget.canScan()) return false;
 
-function beginSweep(ctx, state, centerPos) {
-  stopBreaking(ctx);
-  stopMoving(ctx);
-  state.phase = "sweep";
-  state.sweepCenter = centerPos ?? { ...ctx.bot.location };
-  state.sweepStartTick = ctx.tick;
-  state.sweepTarget = null;
-  state.sweepSkipped = new Set();
-  state.lastNavTick = -999;
+  const spec = RESOURCES[state.resource];
+  const remaining = Math.max(1, state.targetCount - state.mined);
+  let checks = 0;
+
+  while (
+    checks + 7 <= MAX_BLOCK_CHECKS &&
+    state.traceQueue.length > 0 &&
+    state.veinBlocks.length < remaining
+  ) {
+    const curr = state.traceQueue.shift();
+
+    for (const n of NEIGHBORS_6) {
+      if (checks + 7 > MAX_BLOCK_CHECKS || state.veinBlocks.length >= remaining) {
+        state.traceQueue.unshift(curr);
+        break;
+      }
+
+      const np = { x: curr.x + n.dx, y: curr.y + n.dy, z: curr.z + n.dz };
+      const key = posKey(np);
+      if (state.traceSeen.has(key) || state.skippedKeys.has(key)) continue;
+      state.traceSeen.add(key);
+
+      if (dist(state.scanOrigin, np) > SCAN_RADIUS) continue;
+
+      const block = getBlockSafe(ctx.dimension, np);
+      checks++;
+
+      if (!block || !spec.blocks.has(block.typeId)) continue;
+
+      const lavaCheck = checkLavaAdjacent(ctx, np);
+      checks += lavaCheck.checks;
+      if (lavaCheck.unsafe) {
+        state.skippedKeys.add(key);
+        continue;
+      }
+
+      state.veinBlocks.push(np);
+      state.traceQueue.push(np);
+    }
+  }
+
+  if (checks > 0) ctx.budget?.consumeScan?.(checks);
+  return state.traceQueue.length === 0 || state.veinBlocks.length >= remaining;
 }
 
 export default defineSkill({
@@ -205,326 +278,220 @@ export default defineSkill({
   priority: SkillPriority.SURVIVAL,
   interruptible: true,
   isReflex: false,
-  description: "Scans within 20 blocks for stone/coal/iron/copper/sand/dirt, equips best pickaxe/shovel, and mines safely avoiding lava.",
+  description: "Scans within 20 blocks for stone/coal/iron/copper/sand/dirt, equips best tool, and mines safely while skipping blocks adjacent to lava.",
 
-  canRun(ctx, args = {}) {
-    if (!isEntityValid(ctx?.bot)) return false;
-    const opts = args ?? ctx?.args ?? {};
-    return normalizeResource(opts.resource) !== null;
+  canRun(ctx, args) {
+    if (!isBotValid(ctx?.bot)) return false;
+    const eff = getArgs(ctx, args);
+    const res = typeof eff.resource === "string" ? eff.resource.toLowerCase() : "";
+    return Boolean(RESOURCES[res]);
   },
 
-  start(ctx, args = {}) {
-    const opts = args ?? ctx?.args ?? {};
+  start(ctx, args) {
+    const eff = getArgs(ctx, args);
     const state = ctx.skillState;
 
-    state.resource = normalizeResource(opts.resource);
-    state.targetCount = Math.max(1, Number.isFinite(opts.count) ? Math.floor(opts.count) : DEFAULT_COUNT);
-    state.minedCount = 0;
-    state.skipped = new Set();
-    state.veinQueue = [];
-    state.queuedKeys = new Set();
-    state.currentPos = null;
-    state.breaking = false;
-    state.lavaVerified = false;
-    state.expandPos = null;
-    state.expandIdx = 0;
-    state.lastMinedPos = null;
+    const resource = typeof eff.resource === "string" ? eff.resource.toLowerCase() : "";
+    state.resource = RESOURCES[resource] ? resource : null;
+    state.targetCount =
+      Number.isFinite(eff.count) && eff.count > 0 ? Math.floor(eff.count) : DEFAULT_COUNT;
+    state.mined = 0;
+    state.phase = "scan";
+
+    state.scanOrigin = isBotValid(ctx?.bot)
+      ? floorPos(ctx.bot.location)
+      : { x: 0, y: 64, z: 0 };
+    state.scanPass = 0;
+    state.scanRingIdx = 0;
+    state.skippedKeys = new Set();
+
+    state.traceQueue = [];
+    state.traceSeen = new Set();
+    state.veinBlocks = [];
+
+    state.breakingPos = null;
+    state.breakStartTick = 0;
     state.lastNavTick = -999;
-
-    if (isEntityValid(ctx?.bot) && state.resource) {
-      initScan(ctx, state);
-    }
+    state.lastProgressTick = ctx.tick;
+    state.lastProgressPos = isBotValid(ctx?.bot) ? { ...ctx.bot.location } : null;
+    state.stallCount = 0;
   },
 
-  tick(ctx, args = {}) {
-    if (!isEntityValid(ctx?.bot)) return SkillResult.failed("bot_invalid");
+  tick(ctx) {
+    if (!isBotValid(ctx?.bot)) return SkillResult.failed("bot_invalid");
 
     const state = ctx.skillState;
-    if (!state.resource) {
-      const opts = args ?? ctx?.args ?? {};
-      state.resource = normalizeResource(opts.resource);
-      if (!state.resource) return SkillResult.failed("invalid_resource");
-      state.targetCount = Math.max(1, Number.isFinite(opts.count) ? Math.floor(opts.count) : DEFAULT_COUNT);
-      state.minedCount = 0;
-      state.skipped = new Set();
-      state.veinQueue = [];
-      state.queuedKeys = new Set();
-      initScan(ctx, state);
-    }
+    if (!state.resource) return SkillResult.failed("invalid_resource");
 
-    const config = RESOURCE_CONFIG[state.resource];
-    const bot = ctx.bot;
-    const botPos = bot.location;
-    const tracker = { checks: 0 };
-
-    // Verify tool requirement before mining
-    const equippedId = equipBestTool(bot, config.tool);
-    if (getToolTierRank(equippedId) < config.minTier) {
+    const spec = RESOURCES[state.resource];
+    const toolStatus = ensureResourceTool(ctx.bot, spec);
+    if (!toolStatus.ok) {
       stopBreaking(ctx);
       stopMoving(ctx);
-      return SkillResult.failed("insufficient_tool");
+      return SkillResult.failed(toolStatus.reason);
     }
 
-    // 1. Expand adjacent vein blocks after breaking a block
-    if (state.expandPos) {
-      while (state.expandIdx < CARDINALS_3D.length) {
-        const off = CARDINALS_3D[state.expandIdx];
-        const next = {
-          x: state.expandPos.x + off.dx,
-          y: state.expandPos.y + off.dy,
-          z: state.expandPos.z + off.dz
-        };
-        const key = posKey(next);
-
-        if (state.skipped.has(key) || state.queuedKeys.has(key)) {
-          state.expandIdx++;
-          continue;
-        }
-
-        const r = readBlockBudgeted(ctx, next, tracker);
-        if (!r.ok) return SkillResult.running();
-
-        state.expandIdx++;
-        if (r.block && config.blocks.has(r.block.typeId)) {
-          state.veinQueue.push(next);
-          state.queuedKeys.add(key);
-        }
-      }
-      state.expandPos = null;
-      state.expandIdx = 0;
+    let botPos;
+    try {
+      botPos = ctx.bot.location;
+    } catch {
+      return SkillResult.failed("bot_invalid");
     }
 
-    // 2. Incremental scan within 20 blocks (<= 24 blocks/tick, respecting ctx.budget)
+    if (state.mined >= state.targetCount) {
+      stopBreaking(ctx);
+      stopMoving(ctx);
+      return SkillResult.success(`mined ${state.mined} ${state.resource}`);
+    }
+
+    // Phase 1: Incremental scan within 20 blocks
     if (state.phase === "scan") {
-      if (state.veinQueue.length > 0) {
-        state.phase = "mine";
+      const seed = stepResourceScan(ctx, state);
+      if (seed) {
+        state.traceQueue = [seed];
+        state.traceSeen = new Set([posKey(seed)]);
+        state.veinBlocks = [seed];
+        state.phase = "trace";
         return SkillResult.running();
       }
 
-      while (state.scanPass < SCAN_PASSES.length) {
-        const yList = SCAN_PASSES[state.scanPass];
-
-        while (state.scanR <= SCAN_RADIUS) {
-          const perimTotal = 8 * state.scanR;
-
-          while (state.scanPerimIdx < perimTotal) {
-            const { dx, dz } = ringOffset(state.scanR, state.scanPerimIdx);
-
-            while (state.scanYIdx < yList.length) {
-              const dy = yList[state.scanYIdx];
-              const pos = {
-                x: state.scanOrigin.x + dx,
-                y: state.scanOrigin.y + dy,
-                z: state.scanOrigin.z + dz
-              };
-              const key = posKey(pos);
-
-              if (state.skipped.has(key) || state.queuedKeys.has(key)) {
-                state.scanYIdx++;
-                continue;
-              }
-
-              const r = readBlockBudgeted(ctx, pos, tracker);
-              if (!r.ok) return SkillResult.running();
-
-              state.scanYIdx++;
-              if (r.block && config.blocks.has(r.block.typeId)) {
-                state.veinQueue.push(pos);
-                state.queuedKeys.add(key);
-                state.phase = "mine";
-                return SkillResult.running();
-              }
-            }
-
-            state.scanYIdx = 0;
-            state.scanPerimIdx++;
-          }
-
-          state.scanPerimIdx = 0;
-          state.scanR++;
-        }
-
-        state.scanR = 1;
-        state.scanPass++;
+      if (state.scanPass >= DY_PASSES.length) {
+        return state.mined > 0
+          ? SkillResult.failed(`insufficient_${state.resource}`)
+          : SkillResult.failed(`no_${state.resource}_found`);
       }
-
-      if (state.minedCount > 0) {
-        beginSweep(ctx, state, state.lastMinedPos);
-        return SkillResult.running();
-      }
-      return SkillResult.failed("resource_not_found");
+      return SkillResult.running();
     }
 
-    // 3. Approach & mine queued vein blocks safely
-    if (state.phase === "mine") {
-      if (state.minedCount >= state.targetCount) {
-        beginSweep(ctx, state, state.lastMinedPos);
+    // Phase 2: Trace connected safe vein blocks (<= 24 checks/tick)
+    if (state.phase === "trace") {
+      const done = stepTraceVein(ctx, state);
+      if (!done) return SkillResult.running();
+
+      if (state.veinBlocks.length === 0) {
+        state.phase = "scan";
         return SkillResult.running();
       }
 
-      if (!state.currentPos) {
-        if (state.veinQueue.length === 0) {
-          state.phase = "scan";
-          return SkillResult.running();
-        }
-        state.veinQueue.sort((a, b) => distSq(a, botPos) - distSq(b, botPos));
-        state.currentPos = state.veinQueue.shift();
-        state.breaking = false;
-        state.lavaVerified = false;
-        state.stepStartTick = ctx.tick;
-        state.lastNavTick = -999;
+      state.veinBlocks.sort(
+        (a, b) => dist(botPos, blockCenter(a)) - dist(botPos, blockCenter(b))
+      );
+      state.phase = "mine";
+      state.breakingPos = null;
+      state.lastNavTick = -999;
+      state.lastProgressTick = ctx.tick;
+      state.lastProgressPos = { ...botPos };
+      state.stallCount = 0;
+      return SkillResult.running();
+    }
+
+    // Phase 3: Approach and mine each safe block in the vein
+    if (state.veinBlocks.length === 0) {
+      stopBreaking(ctx);
+      state.breakingPos = null;
+      state.phase = "scan";
+      return SkillResult.running();
+    }
+
+    const target = state.veinBlocks[0];
+    const targetKey = posKey(target);
+
+    if (ctx.budget?.canScan && !ctx.budget.canScan()) {
+      return SkillResult.running();
+    }
+
+    const block = getBlockSafe(ctx.dimension, target);
+    ctx.budget?.consumeScan?.(1);
+
+    if (!block || !spec.blocks.has(block.typeId)) {
+      if (state.breakingPos && posKey(state.breakingPos) === targetKey) {
+        stopBreaking(ctx);
+        state.mined++;
+        state.breakingPos = null;
+      }
+      state.skippedKeys.add(targetKey);
+      state.veinBlocks.shift();
+
+      if (state.mined >= state.targetCount) {
+        stopMoving(ctx);
+        return SkillResult.success(`mined ${state.mined} ${state.resource}`);
+      }
+      return SkillResult.running();
+    }
+
+    if (isBlockUnderFeet(botPos, target)) {
+      stopBreaking(ctx);
+      state.breakingPos = null;
+      state.skippedKeys.add(targetKey);
+      state.veinBlocks.shift();
+      return SkillResult.running();
+    }
+
+    const center = blockCenter(target);
+    const reach = dist(getEyePos(botPos), center);
+
+    if (reach > REACH_DIST) {
+      if (state.breakingPos) {
+        stopBreaking(ctx);
+        state.breakingPos = null;
       }
 
-      const target = state.currentPos;
-      const key = posKey(target);
-
-      const r = readBlockBudgeted(ctx, target, tracker);
-      if (!r.ok) return SkillResult.running();
-
-      if (!r.block || !config.blocks.has(r.block.typeId)) {
-        if (state.breaking) {
-          stopBreaking(ctx);
-          state.minedCount++;
-          state.lastMinedPos = { x: target.x + 0.5, y: target.y + 0.5, z: target.z + 0.5 };
-          state.expandPos = target;
-          state.expandIdx = 0;
+      if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
+        const nav = navigateTo(ctx, center, 1.0);
+        if (!nav && reach <= APPROACH_RANGE + 3) {
+          moveDirectTo(ctx, center, 1.0);
         }
-        state.currentPos = null;
-        state.breaking = false;
-        return SkillResult.running();
+        state.lastNavTick = ctx.tick;
       }
 
-      // Skip any block adjacent to lava
-      if (!state.lavaVerified) {
-        const lavaCheck = isLavaAdjacent(ctx, target, tracker);
-        if (lavaCheck.deferred) return SkillResult.running();
-        if (lavaCheck.unsafe) {
-          stopBreaking(ctx);
-          state.skipped.add(key);
-          state.currentPos = null;
-          state.breaking = false;
-          return SkillResult.running();
+      if (ctx.tick - state.lastProgressTick >= STALL_CHECK_TICKS) {
+        const moved = state.lastProgressPos ? dist(botPos, state.lastProgressPos) : 0;
+        if (moved >= 0.4) {
+          state.stallCount = 0;
+        } else {
+          state.stallCount++;
+          if (state.stallCount >= 3) {
+            stopMoving(ctx);
+            state.skippedKeys.add(targetKey);
+            state.veinBlocks.shift();
+            state.stallCount = 0;
+            return SkillResult.running();
+          }
+          try {
+            ctx.bot.jump();
+          } catch {}
         }
-        state.lavaVerified = true;
+        state.lastProgressPos = { ...botPos };
+        state.lastProgressTick = ctx.tick;
       }
 
-      const center = { x: target.x + 0.5, y: target.y + 0.5, z: target.z + 0.5 };
-      const eyePos = { x: botPos.x, y: botPos.y + 1.62, z: botPos.z };
-      const reachDist = dist(eyePos, center);
+      return SkillResult.running();
+    }
 
-      if (reachDist > BREAK_REACH) {
-        if (state.breaking) {
-          stopBreaking(ctx);
-          state.breaking = false;
-        }
-
-        if (ctx.tick - state.stepStartTick >= APPROACH_TIMEOUT_TICKS) {
-          stopMoving(ctx);
-          state.skipped.add(key);
-          state.currentPos = null;
-          return SkillResult.running();
-        }
-
-        if (ctx.tick - state.lastNavTick >= 14) {
-          const navPos = { x: target.x + 0.5, y: target.y, z: target.z + 0.5 };
-          lookAtPos(ctx, center);
-          const nav = navigateTo(ctx, navPos, 1.0);
-          if (!nav) moveDirectTo(ctx, navPos, 1.0);
-          state.lastNavTick = ctx.tick;
-        }
+    // Re-check lava adjacency right before starting to break
+    if (!state.breakingPos || posKey(state.breakingPos) !== targetKey) {
+      const lavaCheck = checkLavaAdjacent(ctx, target);
+      ctx.budget?.consumeScan?.(lavaCheck.checks);
+      if (lavaCheck.unsafe) {
+        state.skippedKeys.add(targetKey);
+        state.veinBlocks.shift();
         return SkillResult.running();
       }
 
       stopMoving(ctx);
       lookAtPos(ctx, center);
-
-      if (!state.breaking) {
-        const started = breakBlockAt(ctx, target);
-        if (started === false) {
-          state.skipped.add(key);
-          state.currentPos = null;
-          return SkillResult.running();
-        }
-        state.breaking = true;
-        state.stepStartTick = ctx.tick;
-        return SkillResult.running();
-      }
-
-      if (ctx.tick - state.stepStartTick >= BREAK_TIMEOUT_TICKS) {
-        stopBreaking(ctx);
-        state.skipped.add(key);
-        state.currentPos = null;
-        state.breaking = false;
-      }
-
+      state.breakingPos = target;
+      state.breakStartTick = ctx.tick;
+      breakBlockAt(ctx, target);
       return SkillResult.running();
     }
 
-    // 4. Sweep nearby mined drops before returning success
-    if (state.phase === "sweep") {
-      if (ctx.tick - state.sweepStartTick >= SWEEP_DURATION_TICKS) {
-        stopMoving(ctx);
-        return SkillResult.success(`mined ${state.minedCount} ${state.resource}`);
-      }
-
-      if (state.sweepTarget && !isEntityValid(state.sweepTarget)) {
-        state.sweepTarget = null;
-      }
-
-      if (!state.sweepTarget) {
-        let items = [];
-        try {
-          items = ctx.dimension?.getEntities?.({
-            location: state.sweepCenter ?? botPos,
-            maxDistance: SWEEP_RADIUS,
-            type: "minecraft:item"
-          }) ?? [];
-        } catch {
-          items = [];
-        }
-
-        const candidates = items
-          .filter((e) => isEntityValid(e) && !state.sweepSkipped.has(e.id))
-          .sort((a, b) => distSq(botPos, a.location) - distSq(botPos, b.location));
-
-        for (const item of candidates) {
-          const check = isItemInHazard(ctx, item.location, tracker);
-          if (check.deferred) return SkillResult.running();
-          if (check.unsafe) {
-            state.sweepSkipped.add(item.id);
-            continue;
-          }
-          state.sweepTarget = item;
-          state.sweepTargetStart = ctx.tick;
-          state.lastNavTick = -999;
-          break;
-        }
-
-        if (!state.sweepTarget) {
-          stopMoving(ctx);
-          return SkillResult.success(`mined ${state.minedCount} ${state.resource}`);
-        }
-      }
-
-      const itemPos = state.sweepTarget.location;
-      if (ctx.tick - state.sweepTargetStart >= 25) {
-        state.sweepSkipped.add(state.sweepTarget.id);
-        state.sweepTarget = null;
-        return SkillResult.running();
-      }
-
-      if (ctx.tick - state.lastNavTick >= 8) {
-        lookAtPos(ctx, itemPos);
-        if (dist(botPos, itemPos) <= 3.0) {
-          moveDirectTo(ctx, itemPos, 1.0);
-        } else {
-          const nav = navigateTo(ctx, itemPos, 1.0);
-          if (!nav) moveDirectTo(ctx, itemPos, 1.0);
-        }
-        state.lastNavTick = ctx.tick;
-      }
-
-      return SkillResult.running();
+    lookAtPos(ctx, center);
+    if (ctx.tick - state.breakStartTick >= BREAK_TIMEOUT_TICKS) {
+      stopBreaking(ctx);
+      state.breakingPos = null;
+      state.skippedKeys.add(targetKey);
+      state.veinBlocks.shift();
     }
 
     return SkillResult.running();

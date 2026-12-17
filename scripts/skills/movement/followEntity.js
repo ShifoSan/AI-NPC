@@ -2,10 +2,8 @@ import { world } from "@minecraft/server";
 import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js";
 import {
   dist,
-  floorPos,
   getBlockSafe,
   lookAtEntity,
-  lookAtPos,
   moveDirectTo,
   navigateTo,
   stopMoving
@@ -13,13 +11,13 @@ import {
 
 const MIN_DIST = 3.0;
 const MAX_DIST = 7.0;
-const APPROACH_STOP_DIST = 4.6;
-const RETREAT_STOP_DIST = 3.8;
+const SETTLE_DIST = 4.8;
+const SPRINT_DIST = 14.0;
 const NAV_REFRESH_TICKS = 12;
-const STUCK_WINDOW_TICKS = 40;
-const MAX_STUCK_WINDOWS = 4;
+const STALL_CHECK_TICKS = 30;
+const MAX_STALL_COUNT = 4;
 
-const HAZARD_IDS = new Set([
+const UNSAFE_IDS = new Set([
   "minecraft:lava",
   "minecraft:flowing_lava",
   "minecraft:water",
@@ -43,229 +41,173 @@ function isEntityValid(entity) {
   }
 }
 
+function getArgs(ctx, args) {
+  return args ?? ctx?.args ?? {};
+}
+
+function resolveTargetName(ctx, args) {
+  const eff = getArgs(ctx, args);
+  const name = eff.targetName ?? ctx?.memory?.ownerName ?? null;
+  return typeof name === "string" && name.trim().length > 0 ? name.trim() : null;
+}
+
 function setSprintingSafe(bot, value) {
   try {
     bot.isSprinting = value;
   } catch {}
 }
 
-function canScan(ctx) {
-  return ctx.budget?.canScan?.() !== false;
-}
+function locateTarget(ctx, targetName) {
+  const botDimId = ctx.dimension?.id ?? ctx.bot?.dimension?.id ?? null;
 
-function readBlock(ctx, pos) {
-  if (!canScan(ctx)) return { ok: false, block: null };
-  const block = getBlockSafe(ctx.dimension, pos);
-  ctx.budget?.consumeScan?.(1);
-  return { ok: true, block };
-}
-
-function isPassableDry(block) {
-  if (!block) return false;
-  if (HAZARD_IDS.has(block.typeId)) return false;
-  return Boolean(block.isAir || (!block.isSolid && !block.isLiquid));
-}
-
-function isSafeRetreatSpot(ctx, pos) {
-  const base = floorPos(pos);
-  const g = readBlock(ctx, { x: base.x, y: base.y - 1, z: base.z });
-  if (!g.ok || !g.block || !g.block.isSolid || g.block.isLiquid || HAZARD_IDS.has(g.block.typeId)) {
-    return false;
-  }
-  const f = readBlock(ctx, { x: base.x, y: base.y, z: base.z });
-  if (!f.ok || !isPassableDry(f.block)) return false;
-  const h = readBlock(ctx, { x: base.x, y: base.y + 1, z: base.z });
-  return h.ok && isPassableDry(h.block);
-}
-
-function resolveTarget(ctx, targetName) {
-  if (!targetName || typeof targetName !== "string") {
-    return { status: "missing", entity: null, isPlayer: false };
-  }
-
-  const lowerName = targetName.toLowerCase();
-  const botDimId = ctx.dimension?.id;
-
-  // Check all online players first to distinguish dimension switch from log-off
+  // Check all online players first to detect dimension switches cleanly
   try {
     const players = world.getAllPlayers();
-    let matched = null;
-    for (const p of players) {
-      if (!isEntityValid(p)) continue;
-      if (p.id && ctx.bot?.id && p.id === ctx.bot.id) continue;
-      if (p.name === targetName) {
-        matched = p;
-        break;
+    for (const player of players) {
+      if (!isEntityValid(player)) continue;
+      if (player.name !== targetName) continue;
+      if (botDimId && player.dimension?.id && player.dimension.id !== botDimId) {
+        return { status: "wrong_dimension", entity: null };
       }
-      if (!matched && p.name?.toLowerCase() === lowerName) {
-        matched = p;
-      }
-    }
-
-    if (matched) {
-      const targetDimId = matched.dimension?.id;
-      if (botDimId && targetDimId && targetDimId !== botDimId) {
-        return { status: "switched_dimension", entity: matched, isPlayer: true };
-      }
-      return { status: "found", entity: matched, isPlayer: true };
+      return { status: "found", entity: player };
     }
   } catch {}
 
-  // Fallback for non-player named entities in the same dimension
+  // Fallback for named non-player entities in current dimension
   try {
     const entities = ctx.dimension?.getEntities?.({ name: targetName }) ?? [];
-    for (const e of entities) {
-      if (!isEntityValid(e)) continue;
-      if (e.id && ctx.bot?.id && e.id === ctx.bot.id) continue;
-      return { status: "found", entity: e, isPlayer: false };
+    for (const entity of entities) {
+      if (!isEntityValid(entity)) continue;
+      if (entity.id && ctx.bot?.id && entity.id === ctx.bot.id) continue;
+      return { status: "found", entity };
     }
   } catch {}
 
-  return { status: "missing", entity: null, isPlayer: false };
+  return { status: "missing", entity: null };
 }
 
-function getTargetName(ctx, args) {
-  const opts = args ?? ctx?.args ?? {};
-  return opts.targetName || ctx?.memory?.ownerName || null;
+function isStepBackSafe(ctx, pos) {
+  if (ctx.budget?.canScan && !ctx.budget.canScan()) return false;
+  const ground = getBlockSafe(ctx.dimension, { x: pos.x, y: pos.y - 1, z: pos.z });
+  const feet = getBlockSafe(ctx.dimension, pos);
+  ctx.budget?.consumeScan?.(2);
+
+  if (!ground || !feet) return false;
+  if (!ground.isSolid || UNSAFE_IDS.has(ground.typeId)) return false;
+  if (feet.isSolid || feet.isLiquid || UNSAFE_IDS.has(feet.typeId)) return false;
+  return true;
 }
 
 export default defineSkill({
   id: "followEntity",
   category: "movement",
-  priority: SkillPriority.COMMAND,
+  priority: SkillPriority.SOCIAL,
   interruptible: true,
   isReflex: false,
-  description: "Follows args.targetName or ctx.memory.ownerName between 3 and 7 blocks away, stopping if they log off or switch dimensions.",
+  description: "Tracks args.targetName or ctx.memory.ownerName, keeping 3-7 blocks distance and stopping cleanly on logoff or dimension change.",
 
-  canRun(ctx, args = {}) {
+  canRun(ctx, args) {
     if (!isEntityValid(ctx?.bot)) return false;
-    const name = getTargetName(ctx, args);
-    if (!name) return false;
-    return resolveTarget(ctx, name).status === "found";
+    return resolveTargetName(ctx, args) !== null;
   },
 
-  start(ctx, args = {}) {
-    const opts = args ?? ctx?.args ?? {};
+  start(ctx, args) {
     const state = ctx.skillState;
-
-    state.targetName = getTargetName(ctx, opts);
-    state.durationTicks = Number.isFinite(opts.durationTicks) ? opts.durationTicks : null;
-    state.startTick = ctx.tick;
+    state.targetName = resolveTargetName(ctx, args);
+    state.hasSeenTarget = false;
+    state.mode = "idle";
     state.lastNavTick = -999;
     state.lastTargetPos = null;
-    state.mode = "hold";
-    state.hasTracked = false;
-    state.wasPlayer = false;
     state.lastProgressTick = ctx.tick;
-    state.lastBotPos = isEntityValid(ctx?.bot) ? { ...ctx.bot.location } : null;
-    state.stuckWindows = 0;
-
-    const res = resolveTarget(ctx, state.targetName);
-    if (res.status === "found") {
-      state.hasTracked = true;
-      state.wasPlayer = res.isPlayer;
-    }
+    state.lastProgressPos = isEntityValid(ctx?.bot)
+      ? { ...ctx.bot.location }
+      : null;
+    state.stallCount = 0;
   },
 
-  tick(ctx, args = {}) {
+  tick(ctx) {
     if (!isEntityValid(ctx?.bot)) return SkillResult.failed("bot_invalid");
 
     const state = ctx.skillState;
-    if (!state.targetName) {
-      state.targetName = getTargetName(ctx, args);
-      if (!state.targetName) return SkillResult.failed("no_target_name");
-    }
+    if (!state.targetName) return SkillResult.failed("no_target");
 
-    if (state.durationTicks !== null && ctx.tick - state.startTick >= state.durationTicks) {
+    const found = locateTarget(ctx, state.targetName);
+    if (found.status === "wrong_dimension") {
       setSprintingSafe(ctx.bot, false);
       stopMoving(ctx);
-      return SkillResult.success("follow_complete");
+      return SkillResult.success("target_changed_dimension");
     }
 
-    const res = resolveTarget(ctx, state.targetName);
-    if (res.status === "switched_dimension") {
+    if (found.status === "missing") {
       setSprintingSafe(ctx.bot, false);
       stopMoving(ctx);
-      return SkillResult.success("target_switched_dimension");
+      return state.hasSeenTarget
+        ? SkillResult.success("target_logged_off")
+        : SkillResult.failed("target_not_found");
     }
 
-    if (res.status !== "found" || !isEntityValid(res.entity)) {
-      setSprintingSafe(ctx.bot, false);
-      stopMoving(ctx);
-      if (state.hasTracked) {
-        return SkillResult.success(state.wasPlayer ? "target_logged_off" : "target_gone");
-      }
-      return SkillResult.failed("target_not_found");
-    }
+    state.hasSeenTarget = true;
+    const target = found.entity;
 
-    state.hasTracked = true;
-    state.wasPlayer = res.isPlayer;
-
-    const bot = ctx.bot;
-    const botPos = bot.location;
+    let botPos;
     let targetPos;
     try {
-      targetPos = res.entity.location;
+      botPos = ctx.bot.location;
+      targetPos = target.location;
     } catch {
-      setSprintingSafe(bot, false);
+      setSprintingSafe(ctx.bot, false);
       stopMoving(ctx);
       return SkillResult.success("target_unloaded");
     }
 
     const d = dist(botPos, targetPos);
 
-    if (d > MAX_DIST) {
+    // Too far: approach until comfortably inside [3, 7]
+    if (d > MAX_DIST || (state.mode === "approach" && d > SETTLE_DIST)) {
       state.mode = "approach";
-    } else if (d < MIN_DIST) {
-      state.mode = "retreat";
-    } else if (state.mode === "approach" && d <= APPROACH_STOP_DIST) {
-      state.mode = "hold";
-      setSprintingSafe(bot, false);
-      stopMoving(ctx);
-    } else if (state.mode === "retreat" && d >= RETREAT_STOP_DIST) {
-      state.mode = "hold";
-      stopMoving(ctx);
-    }
+      const sprint = d > SPRINT_DIST;
+      setSprintingSafe(ctx.bot, sprint);
 
-    if (state.mode === "approach") {
-      const speed = d > 12 ? 1.25 : 1.1;
-      setSprintingSafe(bot, d > 12);
+      const targetMoved =
+        !state.lastTargetPos || dist(targetPos, state.lastTargetPos) >= 2.0;
 
-      const targetMoved = !state.lastTargetPos || dist(state.lastTargetPos, targetPos) >= 2.5;
-      if (targetMoved || ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
-        lookAtEntity(ctx, res.entity);
+      if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS || targetMoved) {
+        const speed = sprint ? 1.2 : 1.0;
         const nav = navigateTo(ctx, targetPos, speed);
-        if (!nav) {
+        if (!nav && d <= 10) {
           moveDirectTo(ctx, targetPos, speed);
         }
         state.lastNavTick = ctx.tick;
         state.lastTargetPos = { x: targetPos.x, y: targetPos.y, z: targetPos.z };
       }
 
-      if (ctx.tick - state.lastProgressTick >= STUCK_WINDOW_TICKS) {
-        if (state.lastBotPos && dist(botPos, state.lastBotPos) < 0.4) {
-          state.stuckWindows++;
-          try {
-            bot.jump();
-          } catch {}
-          if (state.stuckWindows >= MAX_STUCK_WINDOWS) {
-            setSprintingSafe(bot, false);
+      if (ctx.tick - state.lastProgressTick >= STALL_CHECK_TICKS) {
+        const moved = state.lastProgressPos ? dist(botPos, state.lastProgressPos) : 0;
+        if (moved < 0.4) {
+          state.stallCount++;
+          if (state.stallCount >= MAX_STALL_COUNT) {
+            setSprintingSafe(ctx.bot, false);
             stopMoving(ctx);
             return SkillResult.failed("path_blocked");
           }
+          try {
+            ctx.bot.jump();
+          } catch {}
         } else {
-          state.stuckWindows = 0;
+          state.stallCount = 0;
         }
-        state.lastBotPos = { x: botPos.x, y: botPos.y, z: botPos.z };
+        state.lastProgressPos = { x: botPos.x, y: botPos.y, z: botPos.z };
         state.lastProgressTick = ctx.tick;
       }
 
       return SkillResult.running();
     }
 
-    if (state.mode === "retreat") {
-      setSprintingSafe(bot, false);
-      state.stuckWindows = 0;
+    // Too close (< 3 blocks): gently back up if ground behind is safe
+    if (d < MIN_DIST) {
+      state.mode = "backoff";
+      state.stallCount = 0;
+      setSprintingSafe(ctx.bot, false);
 
       let dx = botPos.x - targetPos.x;
       let dz = botPos.z - targetPos.z;
@@ -278,28 +220,31 @@ export default defineSkill({
         dz /= len;
       }
 
-      const retreatPos = {
-        x: targetPos.x + dx * 4.5,
+      const backPos = {
+        x: botPos.x + dx * 1.8,
         y: botPos.y,
-        z: targetPos.z + dz * 4.5
+        z: botPos.z + dz * 1.8
       };
 
-      if (isSafeRetreatSpot(ctx, retreatPos)) {
-        lookAtPos(ctx, retreatPos);
-        moveDirectTo(ctx, retreatPos, 0.85);
+      if (isStepBackSafe(ctx, backPos)) {
+        moveDirectTo(ctx, backPos, 0.85);
       } else {
         stopMoving(ctx);
-        lookAtEntity(ctx, res.entity);
       }
-
+      lookAtEntity(ctx, target);
       return SkillResult.running();
     }
 
-    // Holding comfortably between 3 and 7 blocks
-    setSprintingSafe(bot, false);
-    state.stuckWindows = 0;
+    // Comfortable band [3, 7]: hold position and face target
+    if (state.mode !== "idle") {
+      state.mode = "idle";
+      state.stallCount = 0;
+      setSprintingSafe(ctx.bot, false);
+      stopMoving(ctx);
+    }
+
     if (ctx.tick % 10 === 0) {
-      lookAtEntity(ctx, res.entity);
+      lookAtEntity(ctx, target);
     }
 
     return SkillResult.running();

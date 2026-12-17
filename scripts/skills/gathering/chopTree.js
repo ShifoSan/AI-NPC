@@ -2,11 +2,9 @@ import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js
 import {
   breakBlockAt,
   dist,
-  distSq,
   equipBestTool,
   floorPos,
   getBlockSafe,
-  getInventoryCounts,
   lookAtPos,
   moveDirectTo,
   navigateTo,
@@ -14,15 +12,18 @@ import {
   stopMoving
 } from "../../core/primitives.js";
 
-const SCAN_RADIUS = 24;
 const DEFAULT_COUNT = 12;
-const MAX_BLOCK_CHECKS_PER_TICK = 24;
-const MAX_TREE_LOGS = 40;
-const BREAK_REACH = 4.5;
+const SCAN_RADIUS = 24;
+const MAX_BLOCK_CHECKS = 24;
+const MAX_TRUNK_LOGS = 40;
+const MAX_CHOP_HEIGHT_ABOVE_BASE = 5;
+const REACH_DIST = 4.6;
+const APPROACH_RANGE = 3.2;
 const BREAK_TIMEOUT_TICKS = 110;
-const APPROACH_TIMEOUT_TICKS = 120;
 const SWEEP_RADIUS = 8;
-const SWEEP_DURATION_TICKS = 70;
+const SWEEP_MAX_TICKS = 100;
+const NAV_REFRESH_TICKS = 18;
+const STALL_CHECK_TICKS = 25;
 
 const LOG_IDS = new Set([
   "minecraft:oak_log",
@@ -45,29 +46,35 @@ const HAZARD_IDS = new Set([
   "minecraft:magma"
 ]);
 
-// Scan trunk-level heights first across all rings, then wider heights
-const SCAN_PASSES = [
-  [1, 0, 2, -1],
-  [3, -2, 4, -3, 5, -4, 6, -5, 7, -6]
-];
+// Vertical passes check eye/trunk height first, then hills and valleys
+const DY_PASSES = Object.freeze([1, 3, -1, 5, -3, 7, -5]);
 
-// 6 cardinal + 8 diagonal/upper offsets to capture straight and acacia/dark_oak trunks
-const TREE_NEIGHBORS = [
-  { dx: 0, dy: 1, dz: 0 },
+// Expanding square rings (r = 1..24) so closest trees are discovered first
+const RING_OFFSETS = (() => {
+  const list = [];
+  for (let r = 1; r <= SCAN_RADIUS; r++) {
+    for (let dx = -r; dx <= r; dx++) {
+      for (let dz = -r; dz <= r; dz++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+        list.push({ dx, dz });
+      }
+    }
+  }
+  return list;
+})();
+
+const NEIGHBORS_6 = Object.freeze([
   { dx: 0, dy: -1, dz: 0 },
+  { dx: 0, dy: 1, dz: 0 },
   { dx: 1, dy: 0, dz: 0 },
   { dx: -1, dy: 0, dz: 0 },
   { dx: 0, dy: 0, dz: 1 },
-  { dx: 0, dy: 0, dz: -1 },
-  { dx: 1, dy: 1, dz: 0 },
-  { dx: -1, dy: 1, dz: 0 },
-  { dx: 0, dy: 1, dz: 1 },
-  { dx: 0, dy: 1, dz: -1 },
-  { dx: 1, dy: 1, dz: 1 },
-  { dx: -1, dy: 1, dz: 1 },
-  { dx: 1, dy: 1, dz: -1 },
-  { dx: -1, dy: 1, dz: -1 }
-];
+  { dx: 0, dy: 0, dz: -1 }
+]);
+
+function posKey(p) {
+  return `${p.x},${p.y},${p.z}`;
+}
 
 function isEntityValid(entity) {
   if (!entity) return false;
@@ -80,86 +87,165 @@ function isEntityValid(entity) {
   }
 }
 
-function posKey(p) {
-  return `${p.x},${p.y},${p.z}`;
-}
-
-function countLogsInInventory(bot) {
-  try {
-    const { counts } = getInventoryCounts(bot);
-    let total = 0;
-    for (const [id, amount] of Object.entries(counts)) {
-      if (LOG_IDS.has(id)) total += amount;
-    }
-    return total;
-  } catch {
-    return 0;
-  }
-}
-
-function ringOffset(r, idx) {
-  const sideLen = 2 * r;
-  const side = Math.floor(idx / sideLen);
-  const offset = idx % sideLen;
-  if (side === 0) return { dx: -r + offset, dz: -r };
-  if (side === 1) return { dx: r, dz: -r + offset };
-  if (side === 2) return { dx: r - offset, dz: r };
-  return { dx: -r, dz: r - offset };
-}
-
-function readBlockBudgeted(ctx, pos, tracker) {
-  if (tracker.checks >= MAX_BLOCK_CHECKS_PER_TICK) return { ok: false, block: null };
-  if (ctx.budget?.canScan?.() === false) return { ok: false, block: null };
-  const block = getBlockSafe(ctx.dimension, pos);
-  tracker.checks++;
-  ctx.budget?.consumeScan?.(1);
-  return { ok: true, block };
-}
-
 function isLogBlock(block) {
   return Boolean(block && LOG_IDS.has(block.typeId));
 }
 
-function isItemInHazard(ctx, itemPos, tracker) {
-  const p = floorPos(itemPos);
-  const r1 = readBlockBudgeted(ctx, p, tracker);
-  if (!r1.ok) return { deferred: true, unsafe: false };
-  if (r1.block && HAZARD_IDS.has(r1.block.typeId)) return { deferred: false, unsafe: true };
-
-  const r2 = readBlockBudgeted(ctx, { x: p.x, y: p.y - 1, z: p.z }, tracker);
-  if (!r2.ok) return { deferred: true, unsafe: false };
-  if (r2.block && HAZARD_IDS.has(r2.block.typeId)) return { deferred: false, unsafe: true };
-
-  return { deferred: false, unsafe: false };
+function getArgs(ctx, args) {
+  return args ?? ctx?.args ?? {};
 }
 
-function resetScan(ctx, state) {
-  state.phase = "scan";
-  state.scanOrigin = floorPos(ctx.bot.location);
-  state.scanPass = 0;
-  state.scanR = 1;
-  state.scanPerimIdx = 0;
-  state.scanYIdx = 0;
+function getEyePos(botPos) {
+  return { x: botPos.x, y: botPos.y + 1.62, z: botPos.z };
 }
 
-function beginTrace(state, seedPos) {
-  state.phase = "trace";
-  state.traceSeed = seedPos;
-  state.traceQueue = [seedPos];
-  state.traceVisited = new Set([posKey(seedPos)]);
-  state.traceNeighborIdx = 0;
-  state.treeLogs = [seedPos];
+function blockCenter(p) {
+  return { x: p.x + 0.5, y: p.y + 0.5, z: p.z + 0.5 };
 }
 
-function beginSweep(ctx, state, centerPos) {
-  stopBreaking(ctx);
-  stopMoving(ctx);
-  state.phase = "sweep";
-  state.sweepCenter = centerPos ?? { ...ctx.bot.location };
-  state.sweepStartTick = ctx.tick;
-  state.sweepTarget = null;
-  state.sweepSkipped = new Set();
-  state.lastNavTick = -999;
+function stepLogScan(ctx, state) {
+  if (ctx.budget?.canScan && !ctx.budget.canScan()) return null;
+
+  let checks = 0;
+  let found = null;
+
+  while (checks < MAX_BLOCK_CHECKS && state.scanPass < DY_PASSES.length) {
+    if (state.scanRingIdx >= RING_OFFSETS.length) {
+      state.scanPass++;
+      state.scanRingIdx = 0;
+      continue;
+    }
+
+    const off = RING_OFFSETS[state.scanRingIdx++];
+    const p = {
+      x: state.scanOrigin.x + off.dx,
+      y: state.scanOrigin.y + DY_PASSES[state.scanPass],
+      z: state.scanOrigin.z + off.dz
+    };
+
+    const key = posKey(p);
+    if (state.visitedScanLogs.has(key)) continue;
+
+    const block = getBlockSafe(ctx.dimension, p);
+    checks++;
+
+    if (isLogBlock(block)) {
+      state.visitedScanLogs.add(key);
+      if (!state.failedKeys.has(key)) {
+        found = p;
+        break;
+      }
+    }
+  }
+
+  if (checks > 0) ctx.budget?.consumeScan?.(checks);
+  return found;
+}
+
+function stepTraceTrunk(ctx, state) {
+  if (ctx.budget?.canScan && !ctx.budget.canScan()) return false;
+
+  let checks = 0;
+
+  while (
+    checks < MAX_BLOCK_CHECKS &&
+    state.traceQueue.length > 0 &&
+    state.tracedLogs.length < MAX_TRUNK_LOGS
+  ) {
+    const curr = state.traceQueue.shift();
+    for (const n of NEIGHBORS_6) {
+      if (checks >= MAX_BLOCK_CHECKS || state.tracedLogs.length >= MAX_TRUNK_LOGS) {
+        // Put back if we ran out of per-tick budget mid-node
+        state.traceQueue.unshift(curr);
+        break;
+      }
+
+      const np = { x: curr.x + n.dx, y: curr.y + n.dy, z: curr.z + n.dz };
+      if (
+        Math.abs(np.x - state.traceSeed.x) > 3 ||
+        Math.abs(np.z - state.traceSeed.z) > 3 ||
+        np.y < state.traceSeed.y - 5 ||
+        np.y > state.traceSeed.y + 12
+      ) {
+        continue;
+      }
+
+      const key = posKey(np);
+      if (state.traceSeen.has(key)) continue;
+      state.traceSeen.add(key);
+
+      const block = getBlockSafe(ctx.dimension, np);
+      checks++;
+
+      if (isLogBlock(block)) {
+        state.visitedScanLogs.add(key);
+        state.tracedLogs.push(np);
+        state.traceQueue.push(np);
+      }
+    }
+  }
+
+  if (checks > 0) ctx.budget?.consumeScan?.(checks);
+  return state.traceQueue.length === 0 || state.tracedLogs.length >= MAX_TRUNK_LOGS;
+}
+
+function pickSafeSweepDrop(ctx, state) {
+  if (ctx.budget?.canScan && !ctx.budget.canScan()) return null;
+
+  let items;
+  try {
+    items = ctx.dimension.getEntities({
+      type: "minecraft:item",
+      location: ctx.bot.location,
+      maxDistance: SWEEP_RADIUS
+    });
+  } catch {
+    return null;
+  }
+
+  if (!items || items.length === 0) return null;
+
+  const botPos = ctx.bot.location;
+  const candidates = [];
+  for (const item of items) {
+    if (!isEntityValid(item)) continue;
+    if (state.skippedDrops.has(item.id)) continue;
+    try {
+      candidates.push({ item, d: dist(botPos, item.location) });
+    } catch {}
+  }
+
+  candidates.sort((a, b) => a.d - b.d);
+
+  let checks = 0;
+  let picked = null;
+
+  for (const c of candidates) {
+    if (checks + 2 > MAX_BLOCK_CHECKS) break;
+    let loc;
+    try {
+      loc = c.item.location;
+    } catch {
+      continue;
+    }
+    const atBlock = getBlockSafe(ctx.dimension, loc);
+    const belowBlock = getBlockSafe(ctx.dimension, { x: loc.x, y: loc.y - 0.5, z: loc.z });
+    checks += 2;
+
+    if (
+      (atBlock && HAZARD_IDS.has(atBlock.typeId)) ||
+      (belowBlock && HAZARD_IDS.has(belowBlock.typeId))
+    ) {
+      state.skippedDrops.add(c.item.id);
+      continue;
+    }
+
+    picked = c.item;
+    break;
+  }
+
+  if (checks > 0) ctx.budget?.consumeScan?.(checks);
+  return picked;
 }
 
 export default defineSkill({
@@ -168,360 +254,270 @@ export default defineSkill({
   priority: SkillPriority.SURVIVAL,
   interruptible: true,
   isReflex: false,
-  description: "Incrementally scans for tree logs within 24 blocks, equips best axe, chops bottom-to-top, and sweeps drops.",
+  description: "Incrementally scans for logs within 24 blocks, navigates to trunk, equips best axe, breaks logs bottom-to-top, and sweeps drops.",
 
   canRun(ctx) {
     return isEntityValid(ctx?.bot);
   },
 
-  start(ctx, args = {}) {
-    const opts = args ?? ctx?.args ?? {};
+  start(ctx, args) {
+    const eff = getArgs(ctx, args);
     const state = ctx.skillState;
 
-    state.targetCount = Math.max(1, Number.isFinite(opts.count) ? Math.floor(opts.count) : DEFAULT_COUNT);
-    state.initialLogs = isEntityValid(ctx?.bot) ? countLogsInInventory(ctx.bot) : 0;
-    state.brokenCount = 0;
-    state.unreachable = new Set();
-    state.treeLogs = [];
-    state.currentLog = null;
-    state.breaking = false;
-    state.breakStartTick = 0;
-    state.approachStartTick = 0;
-    state.lastNavTick = -999;
+    state.targetCount =
+      Number.isFinite(eff.count) && eff.count > 0 ? Math.floor(eff.count) : DEFAULT_COUNT;
+    state.gathered = 0;
+    state.phase = "scan";
 
-    if (isEntityValid(ctx?.bot)) {
-      resetScan(ctx, state);
-    }
+    state.scanOrigin = isEntityValid(ctx?.bot)
+      ? floorPos(ctx.bot.location)
+      : { x: 0, y: 64, z: 0 };
+    state.scanPass = 0;
+    state.scanRingIdx = 0;
+    state.visitedScanLogs = new Set();
+    state.failedKeys = new Set();
+
+    state.traceSeed = null;
+    state.traceQueue = [];
+    state.traceSeen = new Set();
+    state.tracedLogs = [];
+    state.trunkLogs = [];
+    state.trunkBase = null;
+
+    state.breakingPos = null;
+    state.breakStartTick = 0;
+
+    state.lastNavTick = -999;
+    state.lastProgressTick = ctx.tick;
+    state.lastProgressPos = isEntityValid(ctx?.bot) ? { ...ctx.bot.location } : null;
+    state.stallCount = 0;
+
+    state.sweepStartTick = 0;
+    state.sweepDrop = null;
+    state.sweepStandTicks = 0;
+    state.skippedDrops = new Set();
   },
 
-  tick(ctx, args = {}) {
+  tick(ctx) {
     if (!isEntityValid(ctx?.bot)) return SkillResult.failed("bot_invalid");
 
     const state = ctx.skillState;
-    if (!state.phase) {
-      const opts = args ?? ctx?.args ?? {};
-      state.targetCount = Math.max(1, Number.isFinite(opts.count) ? Math.floor(opts.count) : DEFAULT_COUNT);
-      state.initialLogs = countLogsInInventory(ctx.bot);
-      state.brokenCount = 0;
-      state.unreachable = new Set();
-      resetScan(ctx, state);
+    let botPos;
+    try {
+      botPos = ctx.bot.location;
+    } catch {
+      return SkillResult.failed("bot_invalid");
     }
 
-    const bot = ctx.bot;
-    const botPos = bot.location;
-    const tracker = { checks: 0 };
-
-    // 1. Incremental ring scan (<= 24 blocks/tick, respecting ctx.budget)
+    // Phase 1: Incremental ring scan for logs
     if (state.phase === "scan") {
-      while (state.scanPass < SCAN_PASSES.length) {
-        const yList = SCAN_PASSES[state.scanPass];
-
-        while (state.scanR <= SCAN_RADIUS) {
-          const perimTotal = 8 * state.scanR;
-
-          while (state.scanPerimIdx < perimTotal) {
-            const { dx, dz } = ringOffset(state.scanR, state.scanPerimIdx);
-
-            while (state.scanYIdx < yList.length) {
-              const dy = yList[state.scanYIdx];
-              const pos = {
-                x: state.scanOrigin.x + dx,
-                y: state.scanOrigin.y + dy,
-                z: state.scanOrigin.z + dz
-              };
-
-              if (state.unreachable.has(posKey(pos))) {
-                state.scanYIdx++;
-                continue;
-              }
-
-              const r = readBlockBudgeted(ctx, pos, tracker);
-              if (!r.ok) return SkillResult.running();
-
-              state.scanYIdx++;
-              if (isLogBlock(r.block)) {
-                beginTrace(state, pos);
-                return SkillResult.running();
-              }
-            }
-
-            state.scanYIdx = 0;
-            state.scanPerimIdx++;
-          }
-
-          state.scanPerimIdx = 0;
-          state.scanR++;
-        }
-
-        state.scanR = 1;
-        state.scanPass++;
+      const seed = stepLogScan(ctx, state);
+      if (seed) {
+        state.traceSeed = seed;
+        state.traceQueue = [seed];
+        state.traceSeen = new Set([posKey(seed)]);
+        state.tracedLogs = [seed];
+        state.phase = "trace";
+        return SkillResult.running();
       }
 
-      // Scan exhausted
-      const gained = Math.max(0, countLogsInInventory(bot) - state.initialLogs);
-      if (gained > 0 || state.brokenCount > 0) {
-        return SkillResult.success(`chopped ${Math.max(gained, state.brokenCount)} logs`);
-      }
-      return SkillResult.failed("no_trees_found");
-    }
-
-    // 2. Incremental BFS to collect connected trunk logs (<= 24 blocks/tick)
-    if (state.phase === "trace") {
-      while (state.traceQueue.length > 0 && state.treeLogs.length < MAX_TREE_LOGS) {
-        const current = state.traceQueue[0];
-
-        while (state.traceNeighborIdx < TREE_NEIGHBORS.length) {
-          const off = TREE_NEIGHBORS[state.traceNeighborIdx];
-          const next = {
-            x: current.x + off.dx,
-            y: current.y + off.dy,
-            z: current.z + off.dz
-          };
-          const key = posKey(next);
-
-          if (
-            state.traceVisited.has(key) ||
-            Math.abs(next.x - state.traceSeed.x) > 4 ||
-            Math.abs(next.z - state.traceSeed.z) > 4 ||
-            next.y < state.traceSeed.y - 4 ||
-            next.y > state.traceSeed.y + 12
-          ) {
-            state.traceNeighborIdx++;
-            continue;
-          }
-
-          const r = readBlockBudgeted(ctx, next, tracker);
-          if (!r.ok) return SkillResult.running();
-
-          state.traceVisited.add(key);
-          state.traceNeighborIdx++;
-
-          if (isLogBlock(r.block)) {
-            state.treeLogs.push(next);
-            state.traceQueue.push(next);
-            if (state.treeLogs.length >= MAX_TREE_LOGS) break;
-          }
+      if (state.scanPass >= DY_PASSES.length) {
+        if (state.gathered > 0) {
+          return SkillResult.failed("no_more_trees");
         }
-
-        if (state.traceNeighborIdx >= TREE_NEIGHBORS.length) {
-          state.traceQueue.shift();
-          state.traceNeighborIdx = 0;
-        }
+        return SkillResult.failed("no_trees_found");
       }
-
-      // Sort bottom-to-top, nearest horizontally on ties
-      state.treeLogs.sort((a, b) => a.y - b.y || distSq(a, botPos) - distSq(b, botPos));
-      state.trunkCenter = {
-        x: state.treeLogs[0].x + 0.5,
-        y: state.treeLogs[0].y,
-        z: state.treeLogs[0].z + 0.5
-      };
-
-      equipBestTool(bot, "axe");
-      state.phase = "approach";
-      state.approachStartTick = ctx.tick;
-      state.lastNavTick = -999;
       return SkillResult.running();
     }
 
-    // 3. Navigate near trunk
+    // Phase 2: Trace connected trunk logs (<= 24 checks/tick) and sort bottom-to-top
+    if (state.phase === "trace") {
+      const done = stepTraceTrunk(ctx, state);
+      if (!done) return SkillResult.running();
+
+      const logs = state.tracedLogs;
+      if (logs.length === 0) {
+        state.phase = "scan";
+        return SkillResult.running();
+      }
+
+      logs.sort((a, b) => {
+        if (a.y !== b.y) return a.y - b.y;
+        return dist(botPos, blockCenter(a)) - dist(botPos, blockCenter(b));
+      });
+
+      const base = logs[0];
+      state.trunkBase = base;
+      state.trunkLogs = logs.filter((p) => p.y <= base.y + MAX_CHOP_HEIGHT_ABOVE_BASE);
+
+      if (state.trunkLogs.length === 0) {
+        state.failedKeys.add(posKey(base));
+        state.phase = "scan";
+        return SkillResult.running();
+      }
+
+      state.phase = "approach";
+      state.lastNavTick = -999;
+      state.lastProgressTick = ctx.tick;
+      state.lastProgressPos = { ...botPos };
+      state.stallCount = 0;
+      return SkillResult.running();
+    }
+
+    // Phase 3: Navigate near trunk base
     if (state.phase === "approach") {
-      const baseLog = state.treeLogs[0];
-      if (!baseLog) {
-        resetScan(ctx, state);
-        return SkillResult.running();
-      }
+      const base = state.trunkBase;
+      const horizDist = Math.hypot(botPos.x - (base.x + 0.5), botPos.z - (base.z + 0.5));
+      const vertDist = Math.abs(botPos.y - base.y);
 
-      const targetCenter = { x: baseLog.x + 0.5, y: baseLog.y + 0.5, z: baseLog.z + 0.5 };
-      const horizDist = Math.hypot(botPos.x - targetCenter.x, botPos.z - targetCenter.z);
-
-      if (horizDist <= 3.0 && Math.abs(botPos.y - baseLog.y) <= 3.5) {
+      if (horizDist <= APPROACH_RANGE && vertDist <= 3.5) {
         stopMoving(ctx);
-        equipBestTool(bot, "axe");
+        equipBestTool(ctx.bot, "axe");
         state.phase = "chop";
-        state.currentLog = null;
-        state.breaking = false;
+        state.breakingPos = null;
         return SkillResult.running();
       }
 
-      if (ctx.tick - state.approachStartTick >= APPROACH_TIMEOUT_TICKS) {
-        stopMoving(ctx);
-        for (const log of state.treeLogs) state.unreachable.add(posKey(log));
-        state.treeLogs = [];
-        resetScan(ctx, state);
-        return SkillResult.running();
-      }
-
-      if (ctx.tick - state.lastNavTick >= 15) {
-        const navGoal = { x: baseLog.x + 0.5, y: baseLog.y, z: baseLog.z + 0.5 };
-        lookAtPos(ctx, targetCenter);
-        const nav = navigateTo(ctx, navGoal, 1.05);
-        if (!nav) {
-          moveDirectTo(ctx, navGoal, 1.05);
+      if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
+        const nav = navigateTo(ctx, { x: base.x + 0.5, y: base.y, z: base.z + 0.5 }, 1.0);
+        if (!nav && horizDist <= 5) {
+          moveDirectTo(ctx, { x: base.x + 0.5, y: base.y, z: base.z + 0.5 }, 1.0);
         }
         state.lastNavTick = ctx.tick;
       }
 
+      if (ctx.tick - state.lastProgressTick >= STALL_CHECK_TICKS) {
+        const moved = state.lastProgressPos ? dist(botPos, state.lastProgressPos) : 0;
+        if (moved >= 0.4) {
+          state.stallCount = 0;
+        } else {
+          state.stallCount++;
+          if (state.stallCount >= 3) {
+            stopMoving(ctx);
+            for (const p of state.trunkLogs) state.failedKeys.add(posKey(p));
+            state.trunkLogs = [];
+            state.phase = "scan";
+            return SkillResult.running();
+          }
+          try {
+            ctx.bot.jump();
+          } catch {}
+        }
+        state.lastProgressPos = { ...botPos };
+        state.lastProgressTick = ctx.tick;
+      }
+
       return SkillResult.running();
     }
 
-    // 4. Break logs bottom-to-top
+    // Phase 4: Chop trunk logs bottom-to-top
     if (state.phase === "chop") {
-      const gained = Math.max(0, countLogsInInventory(bot) - state.initialLogs);
-      if (gained >= state.targetCount || state.brokenCount >= state.targetCount) {
-        beginSweep(ctx, state, state.trunkCenter);
-        return SkillResult.running();
-      }
-
-      if (!state.currentLog) {
-        if (state.treeLogs.length === 0) {
-          beginSweep(ctx, state, state.trunkCenter);
-          return SkillResult.running();
-        }
-        state.currentLog = state.treeLogs.shift();
-        state.breaking = false;
-        state.breakStartTick = ctx.tick;
-        state.lastNavTick = -999;
-      }
-
-      const logPos = state.currentLog;
-      const r = readBlockBudgeted(ctx, logPos, tracker);
-      if (!r.ok) return SkillResult.running();
-
-      if (!isLogBlock(r.block)) {
-        if (state.breaking) {
-          stopBreaking(ctx);
-          state.brokenCount++;
-        }
-        state.currentLog = null;
-        state.breaking = false;
-        return SkillResult.running();
-      }
-
-      const logCenter = { x: logPos.x + 0.5, y: logPos.y + 0.5, z: logPos.z + 0.5 };
-      const eyePos = { x: botPos.x, y: botPos.y + 1.62, z: botPos.z };
-      const reachDist = dist(eyePos, logCenter);
-
-      // Skip upper canopy logs too high to reach from ground
-      if (logPos.y - botPos.y > 4.6) {
+      if (state.gathered >= state.targetCount || state.trunkLogs.length === 0) {
         stopBreaking(ctx);
-        state.currentLog = null;
-        state.breaking = false;
+        stopMoving(ctx);
+        state.breakingPos = null;
+        state.phase = "sweep";
+        state.sweepStartTick = ctx.tick;
+        state.sweepDrop = null;
+        state.sweepStandTicks = 0;
         return SkillResult.running();
       }
 
-      if (reachDist > BREAK_REACH) {
-        if (state.breaking) {
+      const targetLog = state.trunkLogs[0];
+      const block = getBlockSafe(ctx.dimension, targetLog);
+      ctx.budget?.consumeScan?.(1);
+
+      if (!isLogBlock(block)) {
+        if (state.breakingPos && posKey(state.breakingPos) === posKey(targetLog)) {
           stopBreaking(ctx);
-          state.breaking = false;
+          state.gathered++;
+          state.breakingPos = null;
         }
-        if (ctx.tick - state.breakStartTick >= 60) {
-          state.unreachable.add(posKey(logPos));
-          state.currentLog = null;
+        state.trunkLogs.shift();
+        return SkillResult.running();
+      }
+
+      const center = blockCenter(targetLog);
+      const reach = dist(getEyePos(botPos), center);
+
+      if (reach > REACH_DIST) {
+        if (state.breakingPos) {
+          stopBreaking(ctx);
+          state.breakingPos = null;
+        }
+        // Skip log if vertically out of ground reach
+        if (targetLog.y - botPos.y > MAX_CHOP_HEIGHT_ABOVE_BASE) {
+          state.trunkLogs.shift();
           return SkillResult.running();
         }
-        if (ctx.tick - state.lastNavTick >= 12) {
-          const goal = { x: logPos.x + 0.5, y: botPos.y, z: logPos.z + 0.5 };
-          const nav = navigateTo(ctx, goal, 1.0);
-          if (!nav) moveDirectTo(ctx, goal, 1.0);
-          state.lastNavTick = ctx.tick;
-        }
+        moveDirectTo(ctx, { x: center.x, y: botPos.y, z: center.z }, 1.0);
         return SkillResult.running();
       }
 
       stopMoving(ctx);
-      lookAtPos(ctx, logCenter);
+      equipBestTool(ctx.bot, "axe");
+      lookAtPos(ctx, center);
 
-      if (!state.breaking) {
-        equipBestTool(bot, "axe");
-        const started = breakBlockAt(ctx, logPos);
-        if (started === false) {
-          state.currentLog = null;
-          return SkillResult.running();
-        }
-        state.breaking = true;
+      if (!state.breakingPos || posKey(state.breakingPos) !== posKey(targetLog)) {
+        state.breakingPos = targetLog;
         state.breakStartTick = ctx.tick;
-        return SkillResult.running();
-      }
-
-      if (ctx.tick - state.breakStartTick >= BREAK_TIMEOUT_TICKS) {
+        breakBlockAt(ctx, targetLog);
+      } else if (ctx.tick - state.breakStartTick >= BREAK_TIMEOUT_TICKS) {
         stopBreaking(ctx);
-        state.unreachable.add(posKey(logPos));
-        state.currentLog = null;
-        state.breaking = false;
+        state.breakingPos = null;
+        state.failedKeys.add(posKey(targetLog));
+        state.trunkLogs.shift();
       }
 
       return SkillResult.running();
     }
 
-    // 5. Sweep nearby drops before finishing or scanning next tree
+    // Phase 5: Sweep nearby item drops after tree or target count
     if (state.phase === "sweep") {
-      const doneSweeping = () => {
+      if (ctx.tick - state.sweepStartTick >= SWEEP_MAX_TICKS) {
         stopMoving(ctx);
-        const gained = Math.max(0, countLogsInInventory(bot) - state.initialLogs);
-        if (gained >= state.targetCount || state.brokenCount >= state.targetCount) {
-          return SkillResult.success(`gathered ${Math.max(gained, state.brokenCount)} logs`);
+        if (state.gathered >= state.targetCount) {
+          return SkillResult.success(`chopped ${state.gathered} logs`);
         }
-        resetScan(ctx, state);
-        return SkillResult.running();
-      };
-
-      if (ctx.tick - state.sweepStartTick >= SWEEP_DURATION_TICKS) {
-        return doneSweeping();
-      }
-
-      if (state.sweepTarget && !isEntityValid(state.sweepTarget)) {
-        state.sweepTarget = null;
-      }
-
-      if (!state.sweepTarget) {
-        let items = [];
-        try {
-          items = ctx.dimension?.getEntities?.({
-            location: state.sweepCenter ?? botPos,
-            maxDistance: SWEEP_RADIUS,
-            type: "minecraft:item"
-          }) ?? [];
-        } catch {
-          items = [];
-        }
-
-        const candidates = items
-          .filter((e) => isEntityValid(e) && !state.sweepSkipped.has(e.id))
-          .sort((a, b) => distSq(botPos, a.location) - distSq(botPos, b.location));
-
-        for (const item of candidates) {
-          const check = isItemInHazard(ctx, item.location, tracker);
-          if (check.deferred) return SkillResult.running();
-          if (check.unsafe) {
-            state.sweepSkipped.add(item.id);
-            continue;
-          }
-          state.sweepTarget = item;
-          state.sweepTargetStart = ctx.tick;
-          state.lastNavTick = -999;
-          break;
-        }
-
-        if (!state.sweepTarget) {
-          return doneSweeping();
-        }
-      }
-
-      const itemPos = state.sweepTarget.location;
-      if (ctx.tick - state.sweepTargetStart >= 35) {
-        state.sweepSkipped.add(state.sweepTarget.id);
-        state.sweepTarget = null;
+        state.phase = "scan";
         return SkillResult.running();
       }
 
-      if (ctx.tick - state.lastNavTick >= 8) {
-        lookAtPos(ctx, itemPos);
-        if (dist(botPos, itemPos) <= 3.0) {
-          moveDirectTo(ctx, itemPos, 1.05);
-        } else {
-          const nav = navigateTo(ctx, itemPos, 1.05);
-          if (!nav) moveDirectTo(ctx, itemPos, 1.05);
+      if (!isEntityValid(state.sweepDrop)) {
+        state.sweepDrop = pickSafeSweepDrop(ctx, state);
+        state.sweepStandTicks = 0;
+        state.lastNavTick = -999;
+      }
+
+      if (!state.sweepDrop) {
+        stopMoving(ctx);
+        if (state.gathered >= state.targetCount) {
+          return SkillResult.success(`chopped ${state.gathered} logs`);
+        }
+        state.phase = "scan";
+        return SkillResult.running();
+      }
+
+      let dropPos;
+      try {
+        dropPos = state.sweepDrop.location;
+      } catch {
+        state.sweepDrop = null;
+        return SkillResult.running();
+      }
+
+      const d = dist(botPos, dropPos);
+      if (d <= 1.25) {
+        moveDirectTo(ctx, dropPos, 1.0);
+        state.sweepStandTicks++;
+        if (state.sweepStandTicks >= 20) {
+          state.skippedDrops.add(state.sweepDrop.id);
+          state.sweepDrop = null;
+        }
+      } else if (ctx.tick - state.lastNavTick >= 12) {
+        const nav = navigateTo(ctx, dropPos, 1.1);
+        if (!nav && d <= 4) {
+          moveDirectTo(ctx, dropPos, 1.1);
         }
         state.lastNavTick = ctx.tick;
       }
