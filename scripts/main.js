@@ -69,6 +69,8 @@ const LOOK_AHEAD_COOLDOWN_TICKS = 300;
 const FALLBACK_IDLE_COOLDOWN_TICKS = 160;
 const MAX_PLAN_STEPS = 4;
 
+const HAS_DIRECT_SPAWN = typeof gametest.spawnSimulatedPlayer === "function";
+
 const LONG_RUNNING_SKILLS = new Set([
   "chopTree",
   "mineVein",
@@ -148,7 +150,7 @@ configureDecisionBucket({ capacity: 20, refillPerMinute: 180 });
 
 const npcs = new Map(); // npcId -> ctx
 const botEntityToNpcId = new Map(); // entity.id -> npcId
-const pendingSpawns = []; // { name, pos, dimension, ownerName, reply }
+const pendingSpawns = []; // fallback queue if direct spawnSimulatedPlayer is unavailable
 
 let activeHarnessTest = null;
 let harnessBootRequested = false;
@@ -555,13 +557,13 @@ const runner = new SkillRunner({
   }
 });
 
-function createNpcContext(bot, name, ownerName, spawnPos) {
+function createNpcContext(bot, name, ownerName, spawnPos, testHandle = null) {
   const id = `npc_${npcSeq++}`;
   const ctx = {
     id,
     name,
     bot,
-    test: activeHarnessTest,
+    test: testHandle,
     dimension: bot.dimension,
     tick: system.currentTick,
     sensors: createEmptySensors(),
@@ -622,7 +624,19 @@ function scanHomeWorkstations(ctx, centerPos) {
   }
 }
 
-function spawnQueuedNpc(req) {
+function registerSpawnedBot(bot, req, testHandle = null) {
+  const ctx = createNpcContext(bot, req.name, req.ownerName, req.pos, testHandle);
+  scanHomeWorkstations(ctx, req.pos);
+
+  npcs.set(ctx.id, ctx);
+  if (bot.id) botEntityToNpcId.set(bot.id, ctx.id);
+  runner.registerNpc(ctx);
+
+  req.reply?.(`§a[AI-NPC] Spawned ${ctx.name} (${ctx.id}).`);
+  return true;
+}
+
+function spawnQueuedNpcViaHarness(req) {
   if (!activeHarnessTest) return false;
 
   let bot;
@@ -641,15 +655,7 @@ function spawnQueuedNpc(req) {
     bot.teleport(req.pos, { dimension: req.dimension });
   } catch {}
 
-  const ctx = createNpcContext(bot, req.name, req.ownerName, req.pos);
-  scanHomeWorkstations(ctx, req.pos);
-
-  npcs.set(ctx.id, ctx);
-  if (bot.id) botEntityToNpcId.set(bot.id, ctx.id);
-  runner.registerNpc(ctx);
-
-  req.reply?.(`§a[AI-NPC] Spawned ${ctx.name} (${ctx.id}).`);
-  return true;
+  return registerSpawnedBot(bot, req, activeHarnessTest);
 }
 
 function removeNpc(ctx) {
@@ -673,19 +679,21 @@ function findNpcByName(nameQuery) {
   return null;
 }
 
-// Persistent GameTest harness that keeps a live Test handle for SimulatedPlayer spawning.
-gametest
-  .register(HARNESS_NAMESPACE, HARNESS_NAME, (test) => {
-    activeHarnessTest = test;
-    harnessBootRequested = false;
+// Fallback GameTest harness only needed on older BDS builds without standalone spawnSimulatedPlayer.
+if (!HAS_DIRECT_SPAWN) {
+  gametest
+    .register(HARNESS_NAMESPACE, HARNESS_NAME, (test) => {
+      activeHarnessTest = test;
+      harnessBootRequested = false;
 
-    while (pendingSpawns.length > 0) {
-      spawnQueuedNpc(pendingSpawns.shift());
-    }
-  })
-  .maxTicks(2147483647)
-  .structureName(HARNESS_FULL_ID)
-  .padding(0);
+      while (pendingSpawns.length > 0) {
+        spawnQueuedNpcViaHarness(pendingSpawns.shift());
+      }
+    })
+    .maxTicks(2147483647)
+    .structureName(HARNESS_FULL_ID)
+    .padding(0);
+}
 
 function requestNpcSpawn(anchorPlayer, reply, rawName) {
   const name =
@@ -697,20 +705,39 @@ function requestNpcSpawn(anchorPlayer, reply, rawName) {
     return;
   }
 
+  const spawnPos = {
+    x: targetPlayer.location.x + 1.5,
+    y: targetPlayer.location.y,
+    z: targetPlayer.location.z + 1.5
+  };
+
   const req = {
     name,
-    pos: {
-      x: targetPlayer.location.x + 1.5,
-      y: targetPlayer.location.y,
-      z: targetPlayer.location.z + 1.5
-    },
+    pos: spawnPos,
     dimension: targetPlayer.dimension,
     ownerName: targetPlayer.name,
     reply
   };
 
+  // Preferred path on modern BDS: standalone spawnSimulatedPlayer (no .mcstructure needed).
+  if (HAS_DIRECT_SPAWN) {
+    try {
+      const dimLocation = {
+        dimension: targetPlayer.dimension,
+        x: spawnPos.x,
+        y: spawnPos.y,
+        z: spawnPos.z
+      };
+      const bot = gametest.spawnSimulatedPlayer(dimLocation, name, GameMode.Survival);
+      registerSpawnedBot(bot, req, null);
+    } catch (err) {
+      reply(`§c[AI-NPC] Spawn failed: ${err}`);
+    }
+    return;
+  }
+
   if (activeHarnessTest) {
-    spawnQueuedNpc(req);
+    spawnQueuedNpcViaHarness(req);
     return;
   }
 
@@ -732,8 +759,13 @@ function requestNpcSpawn(anchorPlayer, reply, rawName) {
 function buildStatusText() {
   const bucket = getDecisionBucketStatus();
   const router = getRouterStats();
+  const modeLabel = HAS_DIRECT_SPAWN
+    ? "direct"
+    : activeHarnessTest
+      ? "harness ready"
+      : "harness not started";
   const lines = [
-    `§b[AI-NPC] Active: ${npcs.size} | Harness: ${activeHarnessTest ? "ready" : "not started"}`,
+    `§b[AI-NPC] Active: ${npcs.size} | Spawn mode: ${modeLabel}`,
     `§7Decisions bucket: ${bucket.tokens}/${bucket.capacity} | LLM queue: ${router.queued} (in-flight: ${router.inFlight})`
   ];
   for (const ctx of npcs.values()) {
@@ -1032,4 +1064,6 @@ system.runInterval(() => {
   runner.tickAll(activeContexts, tick);
 }, 1);
 
-console.warn("[AI-NPC] Script loaded! Use /npc spawn <name> (or /ainpc:npc spawn <name>).");
+console.warn(
+  `[AI-NPC] Script loaded (spawn mode: ${HAS_DIRECT_SPAWN ? "direct" : "harness"})! Use /npc spawn <name>.`
+);
