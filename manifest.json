@@ -4,7 +4,7 @@
     "name": "AI-NPC (BDS)",
     "description": "Hybrid local micro-skill and 2-stage Gemini/Gemma AI NPC behavior pack for Bedrock Dedicated Server.",
     "uuid": "c4f8a21b-7d9e-4b32-9a10-6e5f3d8c2a11",
-    "version": [1, 0, 0],
+    "version": [1, 0, 1],
     "min_engine_version": [1, 21, 80]
   },
   "modules": [
@@ -14,13 +14,13 @@
       "language": "javascript",
       "uuid": "9b2e74d0-3a61-4f88-8c45-1d7e9a3b5f22",
       "entry": "scripts/main.js",
-      "version": [1, 0, 0]
+      "version": [1, 0, 1]
     }
   ],
   "dependencies": [
     {
       "module_name": "@minecraft/server",
-      "version": "2.0.0-beta"
+      "version": "2.13.0-beta"
     },
     {
       "module_name": "@minecraft/server-gametest",

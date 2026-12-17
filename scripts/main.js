@@ -1,4 +1,11 @@
-import { GameMode, system, world } from "@minecraft/server";
+import {
+  CommandPermissionLevel,
+  CustomCommandParamType,
+  CustomCommandStatus,
+  GameMode,
+  system,
+  world
+} from "@minecraft/server";
 import * as gametest from "@minecraft/server-gametest";
 
 import { createEmptySensors, SkillStatus } from "./core/contracts.js";
@@ -141,11 +148,15 @@ configureDecisionBucket({ capacity: 20, refillPerMinute: 180 });
 
 const npcs = new Map(); // npcId -> ctx
 const botEntityToNpcId = new Map(); // entity.id -> npcId
-const pendingSpawns = []; // { name, pos, dimension, ownerName, requestedBy }
+const pendingSpawns = []; // { name, pos, dimension, ownerName, reply }
 
 let activeHarnessTest = null;
 let harnessBootRequested = false;
 let npcSeq = 1;
+
+function stripColors(text) {
+  return String(text ?? "").replace(/§[0-9a-fk-or]/gi, "");
+}
 
 function isEntityValid(entity) {
   if (!entity) return false;
@@ -622,7 +633,7 @@ function spawnQueuedNpc(req) {
       GameMode.Survival
     );
   } catch (err) {
-    req.requestedBy?.sendMessage?.(`§c[AI-NPC] Spawn failed: ${err}`);
+    req.reply?.(`§c[AI-NPC] Spawn failed: ${err}`);
     return false;
   }
 
@@ -637,7 +648,7 @@ function spawnQueuedNpc(req) {
   if (bot.id) botEntityToNpcId.set(bot.id, ctx.id);
   runner.registerNpc(ctx);
 
-  req.requestedBy?.sendMessage?.(`§a[AI-NPC] Spawned ${ctx.name} (${ctx.id}).`);
+  req.reply?.(`§a[AI-NPC] Spawned ${ctx.name} (${ctx.id}).`);
   return true;
 }
 
@@ -676,18 +687,26 @@ gametest
   .structureName(HARNESS_FULL_ID)
   .padding(0);
 
-function requestNpcSpawn(player, rawName) {
-  const name = (rawName || `NPC_${npcSeq}`).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 16) || `NPC_${npcSeq}`;
+function requestNpcSpawn(anchorPlayer, reply, rawName) {
+  const name =
+    (rawName || `NPC_${npcSeq}`).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 16) || `NPC_${npcSeq}`;
+
+  const targetPlayer = anchorPlayer ?? getRealOnlinePlayers()[0] ?? null;
+  if (!targetPlayer) {
+    reply("§c[AI-NPC] Join the server with at least one player before spawning an NPC.");
+    return;
+  }
+
   const req = {
     name,
     pos: {
-      x: player.location.x + 1.5,
-      y: player.location.y,
-      z: player.location.z + 1.5
+      x: targetPlayer.location.x + 1.5,
+      y: targetPlayer.location.y,
+      z: targetPlayer.location.z + 1.5
     },
-    dimension: player.dimension,
-    ownerName: player.name,
-    requestedBy: player
+    dimension: targetPlayer.dimension,
+    ownerName: targetPlayer.name,
+    reply
   };
 
   if (activeHarnessTest) {
@@ -698,57 +717,87 @@ function requestNpcSpawn(player, rawName) {
   pendingSpawns.push(req);
   if (!harnessBootRequested) {
     harnessBootRequested = true;
-    player.sendMessage(`§e[AI-NPC] Starting GameTest harness (${HARNESS_FULL_ID})...`);
+    reply(`§e[AI-NPC] Starting GameTest harness (${HARNESS_FULL_ID})...`);
     try {
-      player.dimension.runCommand(`gametest run ${HARNESS_FULL_ID}`);
+      targetPlayer.dimension.runCommand(`gametest run ${HARNESS_FULL_ID}`);
     } catch {
       harnessBootRequested = false;
-      player.sendMessage(
-        `§c[AI-NPC] Could not auto-start harness. Run /gametest run ${HARNESS_FULL_ID} after creating structure ${HARNESS_FULL_ID}.`
+      reply(
+        `§c[AI-NPC] Could not auto-start harness. Save a 1x1x1 structure named '${HARNESS_FULL_ID}' and run /gametest run ${HARNESS_FULL_ID}.`
       );
     }
   }
 }
 
-function handleNpcCommand(player, message) {
-  const parts = message.trim().split(/\s+/);
-  const sub = (parts[1] ?? "help").toLowerCase();
-  const arg = parts[2];
+function buildStatusText() {
+  const bucket = getDecisionBucketStatus();
+  const router = getRouterStats();
+  const lines = [
+    `§b[AI-NPC] Active: ${npcs.size} | Harness: ${activeHarnessTest ? "ready" : "not started"}`,
+    `§7Decisions bucket: ${bucket.tokens}/${bucket.capacity} | LLM queue: ${router.queued} (in-flight: ${router.inFlight})`
+  ];
+  for (const ctx of npcs.values()) {
+    const sk = ctx.activeSkill?.id ?? "idle";
+    lines.push(
+      `§f- ${ctx.name} (${ctx.id}): HP ${Math.round(ctx.sensors.hp)}/${Math.round(ctx.sensors.maxHp)} | skill=${sk} | queued=${ctx.memory.planQueue.length}`
+    );
+  }
+  return lines.join("\n");
+}
 
-  if (sub === "spawn") {
-    requestNpcSpawn(player, arg);
+function buildHelpText() {
+  return (
+    "§b[AI-NPC] Commands (use /npc or !npc):\n" +
+    "§f/npc spawn <name> §7- Spawn an AI NPC near you\n" +
+    "§f/npc remove <name|all> §7- Despawn NPC(s)\n" +
+    "§f/npc home [name] §7- Set home + scan bed/chest/furnace\n" +
+    "§f/npc stop [name] §7- Stop active task and clear plan\n" +
+    "§f/npc status §7- Show NPC & AI quota stats"
+  );
+}
+
+function executeNpcAction(sender, reply, sub, arg) {
+  const action = String(sub ?? "help").toLowerCase();
+
+  if (action === "spawn") {
+    requestNpcSpawn(sender, reply, arg);
     return;
   }
 
-  if (sub === "remove" || sub === "despawn") {
+  if (action === "remove" || action === "despawn") {
     if (!arg) {
-      player.sendMessage("§eUsage: !npc remove <name|all>");
+      reply("§eUsage: /npc remove <name|all>");
       return;
     }
     if (arg.toLowerCase() === "all") {
       const count = npcs.size;
       for (const ctx of Array.from(npcs.values())) removeNpc(ctx);
       clearQueue();
-      player.sendMessage(`§a[AI-NPC] Removed ${count} NPC(s).`);
+      reply(`§a[AI-NPC] Removed ${count} NPC(s).`);
       return;
     }
     const target = findNpcByName(arg);
     if (!target) {
-      player.sendMessage(`§c[AI-NPC] No NPC named '${arg}'.`);
+      reply(`§c[AI-NPC] No NPC named '${arg}'.`);
       return;
     }
     removeNpc(target);
-    player.sendMessage(`§a[AI-NPC] Removed ${target.name}.`);
+    reply(`§a[AI-NPC] Removed ${target.name}.`);
     return;
   }
 
-  if (sub === "home") {
-    const targets = arg ? [findNpcByName(arg)].filter(Boolean) : Array.from(npcs.values());
-    if (targets.length === 0) {
-      player.sendMessage("§c[AI-NPC] No matching NPC found.");
+  if (action === "home") {
+    const anchor = sender ?? getRealOnlinePlayers()[0] ?? null;
+    if (!anchor) {
+      reply("§c[AI-NPC] Run /npc home in-game so we know which coordinates to save.");
       return;
     }
-    const pos = floorPos(player.location);
+    const targets = arg ? [findNpcByName(arg)].filter(Boolean) : Array.from(npcs.values());
+    if (targets.length === 0) {
+      reply("§c[AI-NPC] No matching NPC found.");
+      return;
+    }
+    const pos = floorPos(anchor.location);
     for (const ctx of targets) {
       ctx.memory.homePos = pos;
       ctx.memory.bedPos = null;
@@ -756,47 +805,85 @@ function handleNpcCommand(player, message) {
       ctx.memory.furnacePos = null;
       scanHomeWorkstations(ctx, pos);
     }
-    player.sendMessage(
-      `§a[AI-NPC] Set home (${pos.x}, ${pos.y}, ${pos.z}) for ${targets.length} NPC(s).`
-    );
+    reply(`§a[AI-NPC] Set home (${pos.x}, ${pos.y}, ${pos.z}) for ${targets.length} NPC(s).`);
     return;
   }
 
-  if (sub === "stop") {
+  if (action === "stop") {
     const targets = arg ? [findNpcByName(arg)].filter(Boolean) : Array.from(npcs.values());
     for (const ctx of targets) {
       ctx.memory.planQueue = [];
       runner.stopSkill(ctx);
     }
-    player.sendMessage(`§a[AI-NPC] Stopped ${targets.length} NPC(s).`);
+    reply(`§a[AI-NPC] Stopped ${targets.length} NPC(s).`);
     return;
   }
 
-  if (sub === "status") {
-    const bucket = getDecisionBucketStatus();
-    const router = getRouterStats();
-    const lines = [
-      `§b[AI-NPC] Active: ${npcs.size} | Harness: ${activeHarnessTest ? "ready" : "not started"}`,
-      `§7Decisions bucket: ${bucket.tokens}/${bucket.capacity} | LLM queue: ${router.queued} (in-flight: ${router.inFlight})`
-    ];
-    for (const ctx of npcs.values()) {
-      const sk = ctx.activeSkill?.id ?? "idle";
-      lines.push(
-        `§f- ${ctx.name} (${ctx.id}): HP ${Math.round(ctx.sensors.hp)}/${Math.round(ctx.sensors.maxHp)} | skill=${sk} | queued=${ctx.memory.planQueue.length}`
-      );
-    }
-    player.sendMessage(lines.join("\n"));
+  if (action === "status") {
+    reply(buildStatusText());
     return;
   }
 
-  player.sendMessage(
-    "§b[AI-NPC] Commands:\n" +
-      "§f!npc spawn <name> §7- Spawn an AI NPC near you\n" +
-      "§f!npc remove <name|all> §7- Despawn NPC(s)\n" +
-      "§f!npc home [name] §7- Set home + scan bed/chest/furnace\n" +
-      "§f!npc stop [name] §7- Stop active task and clear plan\n" +
-      "§f!npc status §7- Show NPC & AI quota stats"
-  );
+  reply(buildHelpText());
+}
+
+function handleChatCommand(player, message) {
+  const parts = message.trim().split(/\s+/);
+  const sub = (parts[1] ?? "help").toLowerCase();
+  const arg = parts[2];
+  executeNpcAction(player, (msg) => player.sendMessage(msg), sub, arg);
+}
+
+// Native slash command registration: /npc <spawn|remove|home|stop|status|help> [name]
+// Works both in-game (with autocomplete) and in the BDS server console.
+if (system.beforeEvents?.startup) {
+  system.beforeEvents.startup.subscribe((init) => {
+    const reg = init.customCommandRegistry;
+    if (!reg) return;
+
+    reg.registerEnum("ainpc:action", ["spawn", "remove", "home", "stop", "status", "help"]);
+    reg.registerCommand(
+      {
+        name: "ainpc:npc",
+        description: "Manage AI-NPC bots (spawn, remove, home, stop, status, help)",
+        permissionLevel: CommandPermissionLevel.GameDirectors,
+        cheatsRequired: false,
+        mandatoryParameters: [
+          { name: "ainpc:action", type: CustomCommandParamType.Enum }
+        ],
+        optionalParameters: [
+          { name: "target", type: CustomCommandParamType.String }
+        ]
+      },
+      (origin, action, target) => {
+        const sender =
+          origin?.sourceEntity?.typeId === "minecraft:player" ? origin.sourceEntity : null;
+        const reply = (msg) => {
+          if (sender) sender.sendMessage(msg);
+          else console.warn(stripColors(msg));
+        };
+
+        const sub = String(action ?? "help").toLowerCase();
+        if (sub === "status") {
+          const text = buildStatusText();
+          return { status: CustomCommandStatus.Success, message: stripColors(text) };
+        }
+        if (sub === "help") {
+          const text = buildHelpText();
+          return { status: CustomCommandStatus.Success, message: stripColors(text) };
+        }
+
+        system.run(() => {
+          executeNpcAction(sender, reply, sub, target);
+        });
+
+        return {
+          status: CustomCommandStatus.Success,
+          message: `[AI-NPC] Running '${sub}'${target ? ` (${target})` : ""}...`
+        };
+      }
+    );
+  });
 }
 
 function handlePlayerChat(sender, message) {
@@ -844,7 +931,7 @@ function handlePlayerChat(sender, message) {
   }
 }
 
-// Chat listener: intercept !npc commands cleanly, route regular player chat to nearby NPCs.
+// Chat listener: intercept !npc fallback cleanly and route normal chat to nearby NPCs.
 if (world.beforeEvents?.chatSend) {
   world.beforeEvents.chatSend.subscribe((ev) => {
     const msg = String(ev.message ?? "");
@@ -852,7 +939,7 @@ if (world.beforeEvents?.chatSend) {
 
     if (msg.trim().toLowerCase().startsWith("!npc")) {
       ev.cancel = true;
-      system.run(() => handleNpcCommand(sender, msg));
+      system.run(() => handleChatCommand(sender, msg));
       return;
     }
 
@@ -862,7 +949,7 @@ if (world.beforeEvents?.chatSend) {
   world.afterEvents.chatSend.subscribe((ev) => {
     const msg = String(ev.message ?? "");
     if (msg.trim().toLowerCase().startsWith("!npc")) {
-      handleNpcCommand(ev.sender, msg);
+      handleChatCommand(ev.sender, msg);
       return;
     }
     handlePlayerChat(ev.sender, msg);
@@ -944,3 +1031,5 @@ system.runInterval(() => {
 
   runner.tickAll(activeContexts, tick);
 }, 1);
+
+console.warn("[AI-NPC] Script loaded! Use /npc spawn <name> (or /ainpc:npc spawn <name>).");
