@@ -561,6 +561,7 @@ export class SkillRunner {
   }
 
   _clearSuspended(state) {
+    if (!state) return;
     state.suspendedSkill = null;
     state.suspendedArgs = {};
     state.suspendedSource = null;
@@ -586,6 +587,7 @@ export class SkillRunner {
     const state = this._npcStates.get(npcId);
     if (state) {
       const targetCtx = ctx ?? state.lastCtx;
+      this._clearSuspended(state);
       if (state.activeSkill && targetCtx) {
         this._stopActive(targetCtx, state);
       }
@@ -702,7 +704,8 @@ export class SkillRunner {
       }
     }
 
-    if (!skill.isReflex) {
+    const isReflexSkill = Boolean(skill.isReflex || this._reflexes.has(skill.id));
+    if (!isReflexSkill) {
       this._clearSuspended(state);
     }
 
@@ -774,7 +777,7 @@ export class SkillRunner {
       }
 
       if (shouldRun) {
-        if (reflex.isReflex && active && !active.isReflex) {
+        if (active && !active.isReflex && (reflex.isReflex || this._reflexes.has(reflex.id))) {
           state.suspendedSkill = active;
           state.suspendedArgs = state.activeArgs ?? {};
           state.suspendedSource = state.activeSource ?? null;
@@ -881,6 +884,7 @@ export class SkillRunner {
     const state = this._getOrCreateState(ctx.id);
 
     if (!isEntityValid(ctx.bot)) {
+      this._clearSuspended(state);
       if (state.activeSkill) this._stopActive(ctx, state);
       return SkillResult.failed("bot_invalid");
     }
@@ -912,7 +916,7 @@ export class SkillRunner {
       const finishedResult = {
         ...result,
         skillId: active.id,
-        isReflex: Boolean(active.isReflex)
+        isReflex: Boolean(active.isReflex || this._reflexes.has(active.id))
       };
 
       this._stopActive(ctx, state);
@@ -933,28 +937,31 @@ export class SkillRunner {
         } catch {}
       }
 
-      // Auto-resume suspended non-reflex skill when a preempting reflex finishes
-      if (!state.activeSkill && finishedResult.isReflex && state.suspendedSkill) {
-        const suspended = state.suspendedSkill;
+      // Resume suspended non-reflex skill after reflex finishes before requesting a new decision
+      if (finishedResult.isReflex && !state.activeSkill && state.suspendedSkill) {
+        const suspendedSkill = state.suspendedSkill;
         const suspendedArgs = state.suspendedArgs ?? {};
         const suspendedSource = state.suspendedSource ?? "resumed";
         this._clearSuspended(state);
 
-        let canResume = false;
-        try {
-          ctx.args = suspendedArgs;
-          canResume = Boolean(suspended.canRun?.(ctx, suspendedArgs));
-        } catch {
-          canResume = false;
+        let runnable = true;
+        if (typeof suspendedSkill.canRun === "function") {
+          try {
+            ctx.args = suspendedArgs;
+            runnable = Boolean(suspendedSkill.canRun(ctx, suspendedArgs));
+          } catch {
+            runnable = false;
+          } finally {
+            ctx.args = state.activeArgs ?? {};
+          }
         }
-        ctx.args = {};
 
-        if (canResume) {
-          this._activateSkill(ctx, state, suspended, suspendedArgs, suspendedSource);
+        if (runnable) {
+          this._activateSkill(ctx, state, suspendedSkill, suspendedArgs, suspendedSource);
         }
       }
 
-      // If onSkillFinished / resume did not start a follow-up skill, check autopilot / escalate
+      // If onSkillFinished/resume did not start a skill, check autopilot / escalate
       if (!state.activeSkill) {
         const reason = finishedResult.isReflex
           ? "reflex_finished"

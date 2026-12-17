@@ -29,15 +29,8 @@ const STATIONARY_SKILLS = new Set([
   "unstuckRecovery"
 ]);
 
-const STATIONARY_MODES = new Set(["idle", "hold"]);
-
-const STATIONARY_PHASES = new Set([
-  "scan",
-  "trace",
-  "smelt",
-  "craft",
-  "sleeping"
-]);
+const HOLDING_MODES = new Set(["idle", "hold"]);
+const STATIONARY_PHASES = new Set(["scan", "trace", "smelt", "craft", "sleeping"]);
 
 const DIRT_BLOCKS = new Set([
   "minecraft:dirt",
@@ -50,6 +43,11 @@ const DIRT_BLOCKS = new Set([
 ]);
 
 const trackerByBot = new Map();
+
+function clampSpeed(speed, fallback = STRAFE_SPEED) {
+  const val = Number.isFinite(speed) ? speed : fallback;
+  return Math.min(1.0, Math.max(0.05, val));
+}
 
 function isBotValid(bot) {
   if (!bot) return false;
@@ -79,11 +77,11 @@ function getTracker(botKey) {
 }
 
 function isOtherSkillMoving(ctx, tracker) {
-  const st = ctx.skillState;
-  if (st) {
-    if (STATIONARY_MODES.has(st.mode)) return false;
-    if (STATIONARY_PHASES.has(st.phase)) return false;
-  }
+  const mode = ctx.skillState?.mode;
+  if (typeof mode === "string" && HOLDING_MODES.has(mode)) return false;
+
+  const phase = ctx.skillState?.phase;
+  if (typeof phase === "string" && STATIONARY_PHASES.has(phase)) return false;
 
   if (typeof ctx.isMoving === "boolean") return ctx.isMoving;
 
@@ -101,6 +99,7 @@ function isOtherSkillMoving(ctx, tracker) {
     if (vel && Math.hypot(vel.x, vel.z) > 0.002) return true;
   } catch {}
 
+  const st = ctx.skillState;
   if (st && (st.targetPos || st.destination || st.goal || st.moving || st.navTarget)) {
     return true;
   }
@@ -247,7 +246,7 @@ export default defineSkill({
       try {
         ctx.bot.jump();
       } catch {}
-      moveDirectTo(ctx, state.strafeTarget, STRAFE_SPEED);
+      moveDirectTo(ctx, state.strafeTarget, clampSpeed(STRAFE_SPEED));
     }
   },
 
@@ -276,7 +275,7 @@ export default defineSkill({
         try {
           ctx.bot.jump();
         } catch {}
-        moveDirectTo(ctx, state.strafeTarget, STRAFE_SPEED);
+        moveDirectTo(ctx, state.strafeTarget, clampSpeed(STRAFE_SPEED));
         return SkillResult.running();
       }
 
@@ -290,7 +289,7 @@ export default defineSkill({
     }
 
     if (state.strafeTarget) {
-      moveDirectTo(ctx, state.strafeTarget, STRAFE_SPEED);
+      moveDirectTo(ctx, state.strafeTarget, clampSpeed(STRAFE_SPEED));
     }
 
     if (dist(ctx.bot.location, state.startPos) >= STUCK_DIST_THRESHOLD) {
