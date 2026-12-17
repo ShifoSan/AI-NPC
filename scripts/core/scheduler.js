@@ -548,7 +548,8 @@ export class SkillRunner {
         decisionPending: false,
         decisionPendingSince: -9999,
         autopilotBackoff: new Map(),
-        botEntityId: null
+        botEntityId: null,
+        lastCtx: null
       };
       this._npcStates.set(npcId, state);
       this.budgetManager.register(npcId);
@@ -559,6 +560,7 @@ export class SkillRunner {
   registerNpc(ctx) {
     if (!ctx?.id) return;
     const state = this._getOrCreateState(ctx.id);
+    state.lastCtx = ctx;
     if (ctx.bot?.id) {
       state.botEntityId = ctx.bot.id;
       this._botEntityIds.add(ctx.bot.id);
@@ -574,8 +576,9 @@ export class SkillRunner {
   unregisterNpc(npcId, ctx = null) {
     const state = this._npcStates.get(npcId);
     if (state) {
-      if (state.activeSkill && ctx) {
-        this._stopActive(ctx, state);
+      const targetCtx = ctx ?? state.lastCtx;
+      if (state.activeSkill && targetCtx) {
+        this._stopActive(targetCtx, state);
       }
       if (state.botEntityId) {
         this._botEntityIds.delete(state.botEntityId);
@@ -586,7 +589,10 @@ export class SkillRunner {
   }
 
   recordDamage(npcIdOrCtx, attacker = null, tick = getCurrentTick()) {
-    const ctx = typeof npcIdOrCtx === "object" ? npcIdOrCtx : null;
+    const ctx =
+      typeof npcIdOrCtx === "string"
+        ? (this._npcStates.get(npcIdOrCtx)?.lastCtx ?? null)
+        : npcIdOrCtx;
     if (!ctx) return;
     if (!ctx.sensors) ctx.sensors = createEmptySensors();
     ctx.sensors.lastDamagedTick = tick;
@@ -771,25 +777,36 @@ export class SkillRunner {
     if (!this._autopilot) return false;
 
     const tick = ctx.tick;
-    let proposal = null;
-    try {
-      proposal = this._autopilot(ctx, {
-        isIdle: !state.activeSkill,
-        trigger,
-        blockedSkills: (id) =>
-          !this.hasSkill(id) || this._isAutopilotBlocked(state, id, tick)
+    const rejected = new Set();
+
+    // Allow falling through to lower-priority autopilot rules if a rule cannot run
+    for (let attempt = 0; attempt < 4; attempt++) {
+      let proposal = null;
+      try {
+        proposal = this._autopilot(ctx, {
+          isIdle: !state.activeSkill,
+          trigger,
+          blockedSkills: (id) =>
+            rejected.has(id) ||
+            !this.hasSkill(id) ||
+            this._isAutopilotBlocked(state, id, tick)
+        });
+      } catch {
+        return false;
+      }
+
+      if (!proposal || typeof proposal.skillId !== "string") return false;
+      if (rejected.has(proposal.skillId)) return false;
+
+      const res = this.startSkill(ctx, proposal.skillId, proposal.args ?? {}, {
+        source: "autopilot"
       });
-    } catch {
-      return false;
+      if (res.started) return true;
+
+      rejected.add(proposal.skillId);
     }
 
-    if (!proposal || typeof proposal.skillId !== "string") return false;
-    if (this._isAutopilotBlocked(state, proposal.skillId, tick)) return false;
-
-    const res = this.startSkill(ctx, proposal.skillId, proposal.args ?? {}, {
-      source: "autopilot"
-    });
-    return res.started;
+    return false;
   }
 
   _requestDecision(ctx, state, trigger, immediate = false) {
