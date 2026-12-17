@@ -1,0 +1,938 @@
+import { system, world } from "@minecraft/server";
+import {
+  createEmptySensors,
+  SkillPriority,
+  SkillResult,
+  SkillStatus
+} from "./contracts.js";
+import {
+  dist,
+  floorPos,
+  getBlockSafe,
+  getHealth,
+  getInventoryCounts
+} from "./primitives.js";
+import { evaluateAutopilot } from "./autopilot.js";
+
+const DEFAULT_MAX_NPCS_PER_TICK = 2;
+const DEFAULT_MAX_SCAN_COST_PER_NPC = 24;
+const DEFAULT_SENSOR_REFRESH_TICKS = 10;
+const DEFAULT_DECISION_COOLDOWN_TICKS = 20;
+const DEFAULT_AUTOPILOT_BACKOFF_TICKS = 120;
+const DEFAULT_DECISION_PENDING_TIMEOUT = 200;
+
+const HOSTILE_SCAN_RADIUS = 16;
+const PLAYER_SCAN_RADIUS = 24;
+const DROP_SCAN_RADIUS = 14;
+const MAX_TRACKED_DROPS = 16;
+
+// 19 offsets around bot (strictly <= 24 block checks per sensor refresh)
+const LAVA_CHECK_OFFSETS = Object.freeze([
+  { dx: 0, dy: 0, dz: 0 },
+  { dx: 0, dy: -1, dz: 0 },
+  { dx: 0, dy: 1, dz: 0 },
+  { dx: 1, dy: 0, dz: 0 },
+  { dx: -1, dy: 0, dz: 0 },
+  { dx: 0, dy: 0, dz: 1 },
+  { dx: 0, dy: 0, dz: -1 },
+  { dx: 1, dy: 0, dz: 1 },
+  { dx: 1, dy: 0, dz: -1 },
+  { dx: -1, dy: 0, dz: 1 },
+  { dx: -1, dy: 0, dz: -1 },
+  { dx: 1, dy: -1, dz: 0 },
+  { dx: -1, dy: -1, dz: 0 },
+  { dx: 0, dy: -1, dz: 1 },
+  { dx: 0, dy: -1, dz: -1 },
+  { dx: 2, dy: 0, dz: 0 },
+  { dx: -2, dy: 0, dz: 0 },
+  { dx: 0, dy: 0, dz: 2 },
+  { dx: 0, dy: 0, dz: -2 }
+]);
+
+const HOSTILE_FALLBACK_TYPES = new Set([
+  "minecraft:zombie",
+  "minecraft:zombie_villager",
+  "minecraft:zombie_villager_v2",
+  "minecraft:husk",
+  "minecraft:drowned",
+  "minecraft:skeleton",
+  "minecraft:stray",
+  "minecraft:bogged",
+  "minecraft:wither_skeleton",
+  "minecraft:creeper",
+  "minecraft:spider",
+  "minecraft:cave_spider",
+  "minecraft:witch",
+  "minecraft:pillager",
+  "minecraft:vindicator",
+  "minecraft:evocation_illager",
+  "minecraft:ravager",
+  "minecraft:vex",
+  "minecraft:phantom",
+  "minecraft:slime",
+  "minecraft:magma_cube",
+  "minecraft:blaze",
+  "minecraft:ghast",
+  "minecraft:piglin_brute",
+  "minecraft:hoglin",
+  "minecraft:zoglin",
+  "minecraft:endermite",
+  "minecraft:silverfish",
+  "minecraft:breeze",
+  "minecraft:warden"
+]);
+
+function getCurrentTick(fallback = 0) {
+  try {
+    if (typeof system?.currentTick === "number") return system.currentTick;
+  } catch {}
+  return fallback;
+}
+
+function isEntityValid(entity) {
+  if (!entity) return false;
+  try {
+    if (typeof entity.isValid === "function") return entity.isValid();
+    if (typeof entity.isValid === "boolean") return entity.isValid;
+    return Boolean(entity.location);
+  } catch {
+    return false;
+  }
+}
+
+function isEntityAlive(entity) {
+  if (!isEntityValid(entity)) return false;
+  try {
+    const hp = entity.getComponent?.("minecraft:health");
+    if (hp && hp.currentValue <= 0) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isLavaBlock(block) {
+  const id = block?.typeId ?? "";
+  return id === "minecraft:lava" || id === "minecraft:flowing_lava";
+}
+
+function isWaterBlock(block) {
+  const id = block?.typeId ?? "";
+  return id === "minecraft:water" || id === "minecraft:flowing_water";
+}
+
+function detectWater(bot, dimension, botPos) {
+  try {
+    if (typeof bot.isInWater === "boolean") return bot.isInWater;
+  } catch {}
+  const feet = getBlockSafe(dimension, botPos);
+  return isWaterBlock(feet);
+}
+
+function detectFire(bot) {
+  try {
+    return Boolean(bot.getComponent?.("minecraft:onfire"));
+  } catch {
+    return false;
+  }
+}
+
+function detectNearLava(dimension, botPos) {
+  const origin = floorPos(botPos);
+  for (const off of LAVA_CHECK_OFFSETS) {
+    const block = getBlockSafe(dimension, {
+      x: origin.x + off.dx,
+      y: origin.y + off.dy,
+      z: origin.z + off.dz
+    });
+    if (isLavaBlock(block)) return true;
+  }
+  return false;
+}
+
+function findNearestHostile(bot, dimension, botPos) {
+  let entities = null;
+  let usedFamilyQuery = false;
+
+  try {
+    entities = dimension?.getEntities?.({
+      location: botPos,
+      maxDistance: HOSTILE_SCAN_RADIUS,
+      families: ["monster"]
+    });
+    if (entities) usedFamilyQuery = true;
+  } catch {}
+
+  if (!usedFamilyQuery) {
+    try {
+      entities = dimension?.getEntities?.({
+        location: botPos,
+        maxDistance: HOSTILE_SCAN_RADIUS
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  if (!entities || entities.length === 0) return null;
+
+  let nearest = null;
+  let nearestDist = Infinity;
+
+  for (const entity of entities) {
+    if (!isEntityAlive(entity)) continue;
+    if (entity.id && bot.id && entity.id === bot.id) continue;
+    if (!usedFamilyQuery && !HOSTILE_FALLBACK_TYPES.has(entity.typeId)) continue;
+
+    try {
+      const d = dist(botPos, entity.location);
+      if (d <= HOSTILE_SCAN_RADIUS && d < nearestDist) {
+        nearest = entity;
+        nearestDist = d;
+      }
+    } catch {}
+  }
+
+  return nearest;
+}
+
+function findNearestPlayer(bot, dimension, botPos, excludeEntityIds) {
+  let players = null;
+  try {
+    players = world.getAllPlayers();
+  } catch {
+    return null;
+  }
+  if (!players || players.length === 0) return null;
+
+  const dimId = dimension?.id;
+  let nearest = null;
+  let nearestDist = Infinity;
+
+  for (const player of players) {
+    if (!isEntityValid(player)) continue;
+    if (player.id && bot.id && player.id === bot.id) continue;
+    if (excludeEntityIds && player.id && excludeEntityIds.has(player.id)) continue;
+
+    try {
+      if (dimId && player.dimension?.id && player.dimension.id !== dimId) continue;
+      const d = dist(botPos, player.location);
+      if (d <= PLAYER_SCAN_RADIUS && d < nearestDist) {
+        nearest = player;
+        nearestDist = d;
+      }
+    } catch {}
+  }
+
+  return nearest;
+}
+
+function findNearbyDrops(dimension, botPos) {
+  let items;
+  try {
+    items = dimension?.getEntities?.({
+      location: botPos,
+      maxDistance: DROP_SCAN_RADIUS,
+      type: "minecraft:item"
+    });
+  } catch {
+    return [];
+  }
+
+  if (!items || items.length === 0) return [];
+
+  const valid = [];
+  for (const item of items) {
+    if (!isEntityValid(item)) continue;
+    try {
+      valid.push({ item, d: dist(botPos, item.location) });
+    } catch {}
+  }
+
+  valid.sort((a, b) => a.d - b.d);
+  return valid.slice(0, MAX_TRACKED_DROPS).map((entry) => entry.item);
+}
+
+/**
+ * Refreshes ctx.sensors in place with safe world/entity reads.
+ */
+export function refreshSensors(ctx, { excludeEntityIds = null } = {}) {
+  if (!ctx) return null;
+  if (!ctx.sensors) ctx.sensors = createEmptySensors();
+
+  const sensors = ctx.sensors;
+  const bot = ctx.bot;
+  const tick = typeof ctx.tick === "number" ? ctx.tick : getCurrentTick();
+
+  if (!isEntityValid(bot)) {
+    sensors.updatedTick = tick;
+    return sensors;
+  }
+
+  const dimension = ctx.dimension ?? bot.dimension;
+  let botPos;
+  try {
+    botPos = bot.location;
+  } catch {
+    sensors.updatedTick = tick;
+    return sensors;
+  }
+
+  const prevHp = sensors.hp;
+  const health = getHealth(bot);
+  sensors.hp = health.current;
+  sensors.maxHp = health.max;
+
+  if (sensors.updatedTick > 0 && health.current < prevHp) {
+    sensors.lastDamagedTick = tick;
+  }
+
+  sensors.isInWater = detectWater(bot, dimension, botPos);
+  sensors.isOnFire = detectFire(bot);
+  sensors.nearLava = detectNearLava(dimension, botPos);
+  sensors.nearestHostile = findNearestHostile(bot, dimension, botPos);
+  sensors.nearestPlayer = findNearestPlayer(bot, dimension, botPos, excludeEntityIds);
+  sensors.nearbyDrops = findNearbyDrops(dimension, botPos);
+
+  const { counts, emptySlots } = getInventoryCounts(bot);
+  sensors.inventoryCounts = counts;
+  sensors.emptySlots = emptySlots;
+
+  if (sensors.lastAttacker && !isEntityAlive(sensors.lastAttacker)) {
+    sensors.lastAttacker = null;
+  }
+
+  sensors.updatedTick = tick;
+  return sensors;
+}
+
+/**
+ * Caps expensive world scans across all active NPCs to maxNpcsPerTick (default 2)
+ * using fair round-robin rotation with zero wasted slots under low contention.
+ */
+export class TickBudgetManager {
+  constructor(options = {}) {
+    const opts =
+      typeof options === "number" ? { maxNpcsPerTick: options } : (options ?? {});
+    this._maxNpcsPerTick = Math.max(
+      1,
+      Math.floor(opts.maxNpcsPerTick ?? DEFAULT_MAX_NPCS_PER_TICK)
+    );
+    this._maxScanCostPerNpc = Math.max(
+      1,
+      Math.floor(opts.maxScanCostPerNpc ?? DEFAULT_MAX_SCAN_COST_PER_NPC)
+    );
+
+    this._order = [];
+    this._cursor = 0;
+    this._pending = new Set();
+    this._granted = new Set();
+    this._usage = new Map();
+    this._currentTick = -1;
+  }
+
+  register(npcId) {
+    if (!npcId || this._order.includes(npcId)) return;
+    this._order.push(npcId);
+  }
+
+  unregister(npcId) {
+    const idx = this._order.indexOf(npcId);
+    if (idx !== -1) {
+      this._order.splice(idx, 1);
+      if (this._order.length === 0) {
+        this._cursor = 0;
+      } else if (idx < this._cursor) {
+        this._cursor = Math.max(0, this._cursor - 1);
+      } else if (this._cursor >= this._order.length) {
+        this._cursor = 0;
+      }
+    }
+    this._pending.delete(npcId);
+    this._granted.delete(npcId);
+    this._usage.delete(npcId);
+  }
+
+  beginTick(tick = getCurrentTick(), activeNpcIds = null) {
+    if (Array.isArray(activeNpcIds)) {
+      const activeSet = new Set(activeNpcIds);
+      for (const id of activeNpcIds) {
+        this.register(id);
+      }
+      for (let i = this._order.length - 1; i >= 0; i--) {
+        if (!activeSet.has(this._order[i])) {
+          this.unregister(this._order[i]);
+        }
+      }
+    }
+
+    if (tick === this._currentTick) return;
+
+    this._currentTick = tick;
+    this._granted.clear();
+    this._usage.clear();
+
+    if (this._order.length === 0 || this._pending.size === 0) return;
+
+    // Grant up to maxNpcsPerTick waiting NPCs starting from round-robin cursor
+    const total = this._order.length;
+    let visited = 0;
+    let idx = this._cursor % total;
+
+    while (visited < total && this._granted.size < this._maxNpcsPerTick) {
+      const id = this._order[idx];
+      if (this._pending.has(id)) {
+        this._pending.delete(id);
+        this._granted.add(id);
+        this._cursor = (idx + 1) % total;
+      }
+      idx = (idx + 1) % total;
+      visited++;
+    }
+  }
+
+  _ensureTick(tick) {
+    const t = typeof tick === "number" ? tick : getCurrentTick();
+    if (t !== this._currentTick) {
+      this.beginTick(t);
+    }
+  }
+
+  canScan(npcId, tick = null) {
+    if (!npcId) return false;
+    this._ensureTick(tick);
+    this.register(npcId);
+
+    if (this._granted.has(npcId)) {
+      return (this._usage.get(npcId) ?? 0) < this._maxScanCostPerNpc;
+    }
+
+    if (this._granted.size < this._maxNpcsPerTick) {
+      this._pending.delete(npcId);
+      this._granted.add(npcId);
+      const idx = this._order.indexOf(npcId);
+      if (idx !== -1 && this._order.length > 0) {
+        this._cursor = (idx + 1) % this._order.length;
+      }
+      return true;
+    }
+
+    this._pending.add(npcId);
+    return false;
+  }
+
+  consumeScan(npcId, cost = 1, tick = null) {
+    if (!npcId) return;
+    this._ensureTick(tick);
+    this.register(npcId);
+
+    const delta = Math.max(0, Number(cost) || 1);
+    this._usage.set(npcId, (this._usage.get(npcId) ?? 0) + delta);
+
+    if (!this._granted.has(npcId) && this._granted.size < this._maxNpcsPerTick) {
+      this._pending.delete(npcId);
+      this._granted.add(npcId);
+      const idx = this._order.indexOf(npcId);
+      if (idx !== -1 && this._order.length > 0) {
+        this._cursor = (idx + 1) % this._order.length;
+      }
+    }
+  }
+
+  createBudgetFor(npcId, getTick = null) {
+    return {
+      canScan: () => this.canScan(npcId, getTick?.()),
+      consumeScan: (cost = 1) => this.consumeScan(npcId, cost, getTick?.())
+    };
+  }
+
+  getStats() {
+    return {
+      tick: this._currentTick,
+      maxNpcsPerTick: this._maxNpcsPerTick,
+      grantedCount: this._granted.size,
+      grantedIds: Array.from(this._granted),
+      pendingCount: this._pending.size
+    };
+  }
+}
+
+/**
+ * Runtime scheduler that executes reflexes and skills for active NPCs.
+ * Skills and reflexes are injected at init (never hardcoded).
+ */
+export class SkillRunner {
+  constructor({
+    skills = [],
+    reflexes = [],
+    budgetManager = null,
+    sensorRefreshInterval = DEFAULT_SENSOR_REFRESH_TICKS,
+    decisionCooldownTicks = DEFAULT_DECISION_COOLDOWN_TICKS,
+    autopilotFailureBackoffTicks = DEFAULT_AUTOPILOT_BACKOFF_TICKS,
+    decisionPendingTimeoutTicks = DEFAULT_DECISION_PENDING_TIMEOUT,
+    autopilot = evaluateAutopilot,
+    onSkillFinished = null,
+    onNeedDecision = null
+  } = {}) {
+    this.budgetManager = budgetManager ?? new TickBudgetManager();
+    this._sensorRefreshInterval = Math.max(1, Math.floor(sensorRefreshInterval));
+    this._decisionCooldownTicks = Math.max(1, Math.floor(decisionCooldownTicks));
+    this._autopilotBackoffTicks = Math.max(0, Math.floor(autopilotFailureBackoffTicks));
+    this._decisionPendingTimeout = Math.max(1, Math.floor(decisionPendingTimeoutTicks));
+    this._autopilot = typeof autopilot === "function" ? autopilot : null;
+    this._onSkillFinished = typeof onSkillFinished === "function" ? onSkillFinished : null;
+    this._onNeedDecision = typeof onNeedDecision === "function" ? onNeedDecision : null;
+
+    this._skills = new Map();
+    this._reflexes = new Map();
+    this._reflexesSorted = [];
+    this._npcStates = new Map();
+    this._botEntityIds = new Set();
+
+    for (const def of reflexes) {
+      this.register(def, true);
+    }
+    for (const def of skills) {
+      this.register(def);
+    }
+  }
+
+  register(def, forceReflex = false) {
+    if (!def?.id || typeof def.tick !== "function") {
+      throw new Error(`Cannot register invalid skill: ${def?.id ?? "unnamed"}`);
+    }
+
+    if (forceReflex || def.isReflex) {
+      this._reflexes.set(def.id, def);
+      this._reflexesSorted = Array.from(this._reflexes.values()).sort(
+        (a, b) => (b.priority ?? 0) - (a.priority ?? 0)
+      );
+    } else {
+      this._skills.set(def.id, def);
+    }
+  }
+
+  registerSkill(def) {
+    this.register(def, false);
+  }
+
+  registerReflex(def) {
+    this.register(def, true);
+  }
+
+  getSkill(skillId) {
+    return this._skills.get(skillId) ?? this._reflexes.get(skillId) ?? null;
+  }
+
+  hasSkill(skillId) {
+    return this._skills.has(skillId) || this._reflexes.has(skillId);
+  }
+
+  listSkills() {
+    return Array.from(this._skills.values());
+  }
+
+  listReflexes() {
+    return this._reflexesSorted.slice();
+  }
+
+  _getOrCreateState(npcId) {
+    let state = this._npcStates.get(npcId);
+    if (!state) {
+      state = {
+        activeSkill: null,
+        activeArgs: {},
+        activeSource: null,
+        sensorsInitialized: false,
+        lastDecisionTick: -9999,
+        decisionPending: false,
+        decisionPendingSince: -9999,
+        autopilotBackoff: new Map(),
+        botEntityId: null
+      };
+      this._npcStates.set(npcId, state);
+      this.budgetManager.register(npcId);
+    }
+    return state;
+  }
+
+  registerNpc(ctx) {
+    if (!ctx?.id) return;
+    const state = this._getOrCreateState(ctx.id);
+    if (ctx.bot?.id) {
+      state.botEntityId = ctx.bot.id;
+      this._botEntityIds.add(ctx.bot.id);
+    }
+    if (!ctx.sensors) ctx.sensors = createEmptySensors();
+    if (!ctx.memory) ctx.memory = {};
+    if (!ctx.skillState) ctx.skillState = {};
+    if (!ctx.budget) {
+      ctx.budget = this.budgetManager.createBudgetFor(ctx.id, () => ctx.tick);
+    }
+  }
+
+  unregisterNpc(npcId, ctx = null) {
+    const state = this._npcStates.get(npcId);
+    if (state) {
+      if (state.activeSkill && ctx) {
+        this._stopActive(ctx, state);
+      }
+      if (state.botEntityId) {
+        this._botEntityIds.delete(state.botEntityId);
+      }
+      this._npcStates.delete(npcId);
+    }
+    this.budgetManager.unregister(npcId);
+  }
+
+  recordDamage(npcIdOrCtx, attacker = null, tick = getCurrentTick()) {
+    const ctx = typeof npcIdOrCtx === "object" ? npcIdOrCtx : null;
+    if (!ctx) return;
+    if (!ctx.sensors) ctx.sensors = createEmptySensors();
+    ctx.sensors.lastDamagedTick = tick;
+    if (attacker && attacker.id !== ctx.bot?.id) {
+      ctx.sensors.lastAttacker = attacker;
+    }
+  }
+
+  setDecisionPending(npcId, pending = true, tick = getCurrentTick()) {
+    const state = this._getOrCreateState(npcId);
+    state.decisionPending = Boolean(pending);
+    state.decisionPendingSince = pending ? tick : -9999;
+  }
+
+  getActiveSkill(npcId) {
+    return this._npcStates.get(npcId)?.activeSkill ?? null;
+  }
+
+  isIdle(npcId) {
+    return !this.getActiveSkill(npcId);
+  }
+
+  _stopActive(ctx, state) {
+    const prev = state.activeSkill;
+    const prevArgs = state.activeArgs;
+    if (!prev) return;
+
+    try {
+      prev.stop?.(ctx, prevArgs);
+    } catch {}
+
+    state.activeSkill = null;
+    state.activeArgs = {};
+    state.activeSource = null;
+    ctx.activeSkill = null;
+    ctx.args = {};
+    ctx.skillState = {};
+  }
+
+  _activateSkill(ctx, state, skill, args = {}, source = "external") {
+    if (state.activeSkill) {
+      this._stopActive(ctx, state);
+    }
+
+    const normalizedArgs = args && typeof args === "object" ? args : {};
+    ctx.skillState = {};
+    ctx.args = normalizedArgs;
+    ctx.activeSkill = skill;
+
+    state.activeSkill = skill;
+    state.activeArgs = normalizedArgs;
+    state.activeSource = source;
+    state.decisionPending = false;
+
+    try {
+      skill.start?.(ctx, normalizedArgs);
+      return true;
+    } catch {
+      this._stopActive(ctx, state);
+      return false;
+    }
+  }
+
+  startSkill(ctx, skillId, args = {}, options = {}) {
+    if (!ctx?.id) return { started: false, reason: "invalid_ctx" };
+    const skill = this.getSkill(skillId);
+    if (!skill) return { started: false, reason: "unknown_skill" };
+
+    this.registerNpc(ctx);
+    const state = this._getOrCreateState(ctx.id);
+    const active = state.activeSkill;
+    const force = Boolean(options.force);
+
+    if (active && !force) {
+      if (active.isReflex && active.priority >= SkillPriority.REFLEX_CRITICAL) {
+        return { started: false, reason: "critical_reflex_active" };
+      }
+      if (!active.interruptible && (skill.priority ?? 0) < SkillPriority.REFLEX_CRITICAL) {
+        return { started: false, reason: "active_skill_uninterruptible" };
+      }
+    }
+
+    if (!options.skipCanRun) {
+      let runnable = false;
+      try {
+        ctx.args = args ?? {};
+        runnable = Boolean(skill.canRun?.(ctx, args ?? {}));
+      } catch {
+        runnable = false;
+      }
+      if (!runnable) {
+        ctx.args = state.activeArgs ?? {};
+        return { started: false, reason: "cannot_run" };
+      }
+    }
+
+    const ok = this._activateSkill(
+      ctx,
+      state,
+      skill,
+      args ?? {},
+      options.source ?? "external"
+    );
+    return ok ? { started: true, skillId: skill.id } : { started: false, reason: "start_failed" };
+  }
+
+  stopSkill(ctx) {
+    if (!ctx?.id) return;
+    const state = this._npcStates.get(ctx.id);
+    if (!state) return;
+    this._stopActive(ctx, state);
+  }
+
+  refreshSensors(ctx, force = false) {
+    if (!ctx?.id) return null;
+    const state = this._getOrCreateState(ctx.id);
+    const tick = typeof ctx.tick === "number" ? ctx.tick : getCurrentTick();
+
+    if (
+      force ||
+      !state.sensorsInitialized ||
+      !ctx.sensors ||
+      tick - ctx.sensors.updatedTick >= this._sensorRefreshInterval
+    ) {
+      refreshSensors(ctx, { excludeEntityIds: this._botEntityIds });
+      state.sensorsInitialized = true;
+    }
+
+    return ctx.sensors;
+  }
+
+  _canReflexPreempt(active, reflex) {
+    if (!active) return true;
+    const reflexPriority = reflex.priority ?? SkillPriority.REFLEX_NORMAL;
+    const activePriority = active.priority ?? SkillPriority.SURVIVAL;
+    const isCritical = reflexPriority >= SkillPriority.REFLEX_CRITICAL;
+
+    if (active.isReflex) {
+      return reflexPriority > activePriority && (active.interruptible || isCritical);
+    }
+
+    return Boolean(active.interruptible || isCritical);
+  }
+
+  _checkReflexes(ctx, state) {
+    for (const reflex of this._reflexesSorted) {
+      const active = state.activeSkill;
+      if (active && active.id === reflex.id) {
+        // Active reflex already running; lower-priority reflexes cannot preempt it
+        return false;
+      }
+      if (!this._canReflexPreempt(active, reflex)) {
+        continue;
+      }
+
+      let shouldRun = false;
+      try {
+        shouldRun = Boolean(reflex.canRun?.(ctx, {}));
+      } catch {
+        shouldRun = false;
+      }
+
+      if (shouldRun) {
+        return this._activateSkill(ctx, state, reflex, {}, "reflex");
+      }
+    }
+
+    return false;
+  }
+
+  _isAutopilotBlocked(state, skillId, tick) {
+    const until = state.autopilotBackoff.get(skillId);
+    if (until === undefined) return false;
+    if (tick >= until) {
+      state.autopilotBackoff.delete(skillId);
+      return false;
+    }
+    return true;
+  }
+
+  _tryAutopilot(ctx, state, trigger) {
+    if (!this._autopilot) return false;
+
+    const tick = ctx.tick;
+    let proposal = null;
+    try {
+      proposal = this._autopilot(ctx, {
+        isIdle: !state.activeSkill,
+        trigger,
+        blockedSkills: (id) =>
+          !this.hasSkill(id) || this._isAutopilotBlocked(state, id, tick)
+      });
+    } catch {
+      return false;
+    }
+
+    if (!proposal || typeof proposal.skillId !== "string") return false;
+    if (this._isAutopilotBlocked(state, proposal.skillId, tick)) return false;
+
+    const res = this.startSkill(ctx, proposal.skillId, proposal.args ?? {}, {
+      source: "autopilot"
+    });
+    return res.started;
+  }
+
+  _requestDecision(ctx, state, trigger, immediate = false) {
+    const tick = ctx.tick;
+
+    if (state.decisionPending) {
+      if (tick - state.decisionPendingSince < this._decisionPendingTimeout) {
+        return;
+      }
+      state.decisionPending = false;
+    }
+
+    if (!immediate && tick - state.lastDecisionTick < this._decisionCooldownTicks) {
+      return;
+    }
+
+    // Check 0-token local autopilot before waking AI Stage 1
+    if (this._tryAutopilot(ctx, state, trigger)) {
+      return;
+    }
+
+    state.lastDecisionTick = tick;
+    if (!this._onNeedDecision) return;
+
+    let decision = null;
+    try {
+      decision = this._onNeedDecision(ctx, trigger);
+    } catch {
+      return;
+    }
+
+    // Support synchronous decision return ({ skillId, args }) in addition to async assign
+    if (decision && typeof decision.skillId === "string" && !state.activeSkill) {
+      this.startSkill(ctx, decision.skillId, decision.args ?? {}, { source: "decision" });
+    }
+  }
+
+  tick(ctx) {
+    if (!ctx?.id) return null;
+
+    if (typeof ctx.tick !== "number") {
+      ctx.tick = getCurrentTick();
+    }
+    if (!ctx.dimension && ctx.bot?.dimension) {
+      ctx.dimension = ctx.bot.dimension;
+    }
+
+    this.registerNpc(ctx);
+    const state = this._getOrCreateState(ctx.id);
+
+    if (!isEntityValid(ctx.bot)) {
+      if (state.activeSkill) this._stopActive(ctx, state);
+      return SkillResult.failed("bot_invalid");
+    }
+
+    // 1. Refresh sensors every 10 ticks
+    this.refreshSensors(ctx, false);
+
+    // 2. Check reflexes highest-priority-first (may preempt active skill)
+    this._checkReflexes(ctx, state);
+
+    // 3. Tick active skill if any
+    if (state.activeSkill) {
+      const active = state.activeSkill;
+      const activeArgs = state.activeArgs;
+      ctx.activeSkill = active;
+      ctx.args = activeArgs;
+
+      let result;
+      try {
+        result = active.tick(ctx, activeArgs);
+      } catch {
+        result = SkillResult.failed("skill_exception");
+      }
+
+      if (!result || result.status === SkillStatus.RUNNING) {
+        return result ?? SkillResult.running();
+      }
+
+      const finishedResult = {
+        ...result,
+        skillId: active.id,
+        isReflex: Boolean(active.isReflex)
+      };
+
+      this._stopActive(ctx, state);
+
+      if (
+        finishedResult.status === SkillStatus.FAILED &&
+        this._autopilotBackoffTicks > 0
+      ) {
+        state.autopilotBackoff.set(
+          finishedResult.skillId,
+          ctx.tick + this._autopilotBackoffTicks
+        );
+      }
+
+      if (this._onSkillFinished) {
+        try {
+          this._onSkillFinished(ctx, finishedResult);
+        } catch {}
+      }
+
+      // If onSkillFinished did not start a follow-up skill, check autopilot / escalate
+      if (!state.activeSkill) {
+        const reason = finishedResult.isReflex
+          ? "reflex_finished"
+          : finishedResult.status === SkillStatus.FAILED
+            ? "skill_failed"
+            : "skill_finished";
+        this._requestDecision(
+          ctx,
+          state,
+          {
+            reason,
+            skillId: finishedResult.skillId,
+            result: finishedResult,
+            tick: ctx.tick
+          },
+          true
+        );
+      }
+
+      return finishedResult;
+    }
+
+    // 4. Idle NPC -> check local autopilot, else escalate to AI decision callback
+    this._requestDecision(ctx, state, { reason: "idle", tick: ctx.tick }, false);
+    return null;
+  }
+
+  tickAll(contexts, tick = null) {
+    if (!Array.isArray(contexts) || contexts.length === 0) return;
+    const currentTick = typeof tick === "number" ? tick : getCurrentTick();
+    const activeIds = contexts.filter((c) => c?.id).map((c) => c.id);
+    this.budgetManager.beginTick(currentTick, activeIds);
+
+    for (const ctx of contexts) {
+      if (!ctx?.id) continue;
+      ctx.tick = currentTick;
+      try {
+        this.tick(ctx);
+      } catch {}
+    }
+  }
+}
