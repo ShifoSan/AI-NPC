@@ -18,12 +18,23 @@ function normalizeItemId(raw) {
   return clean.includes(":") ? clean : `minecraft:${clean}`;
 }
 
+function isEntityValid(entity) {
+  if (!entity) return false;
+  try {
+    if (typeof entity.isValid === "function") return entity.isValid();
+    if (typeof entity.isValid === "boolean") return entity.isValid;
+    return Boolean(entity.location);
+  } catch {
+    return false;
+  }
+}
+
 function findPlayer(dimension, playerName) {
   if (!playerName) return null;
   const targetLower = playerName.trim().toLowerCase();
   try {
     for (const p of world.getAllPlayers()) {
-      if (!p || !(p.isValid?.() ?? true)) continue;
+      if (!isEntityValid(p)) continue;
       if (p.dimension?.id !== dimension.id) continue;
       if (p.name?.toLowerCase() === targetLower) return p;
     }

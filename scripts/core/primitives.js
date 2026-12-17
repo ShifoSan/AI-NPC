@@ -59,9 +59,20 @@ export function lookAtPos(ctx, worldPos) {
   } catch {}
 }
 
+export function isEntityValid(entity) {
+  if (!entity) return false;
+  try {
+    if (typeof entity.isValid === "function") return entity.isValid();
+    if (typeof entity.isValid === "boolean") return entity.isValid;
+    return Boolean(entity.location);
+  } catch {
+    return false;
+  }
+}
+
 export function lookAtEntity(ctx, entity) {
   try {
-    if (entity?.isValid?.() ?? true) ctx.bot.lookAtEntity(entity);
+    if (isEntityValid(entity)) ctx.bot.lookAtEntity(entity);
   } catch {}
 }
 

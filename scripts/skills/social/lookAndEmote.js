@@ -2,13 +2,24 @@ import { world } from "@minecraft/server";
 import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js";
 import { lookAtEntity, stopMoving } from "../../core/primitives.js";
 
+function isEntityValid(entity) {
+  if (!entity) return false;
+  try {
+    if (typeof entity.isValid === "function") return entity.isValid();
+    if (typeof entity.isValid === "boolean") return entity.isValid;
+    return Boolean(entity.location);
+  } catch {
+    return false;
+  }
+}
+
 function findTarget(dimension, targetName) {
   if (!targetName) return null;
   const targetLower = targetName.trim().toLowerCase();
 
   try {
     for (const p of world.getAllPlayers()) {
-      if (!p || !(p.isValid?.() ?? true)) continue;
+      if (!isEntityValid(p)) continue;
       if (p.dimension?.id !== dimension.id) continue;
       if (p.name?.toLowerCase() === targetLower) return p;
     }
@@ -17,7 +28,7 @@ function findTarget(dimension, targetName) {
   try {
     const entities = dimension.getEntities({ name: targetName });
     for (const e of entities) {
-      if (e && (e.isValid?.() ?? true)) return e;
+      if (isEntityValid(e)) return e;
     }
   } catch {}
 
