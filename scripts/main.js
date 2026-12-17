@@ -86,6 +86,16 @@ const ARG_DEPENDENT_SKILLS = new Set([
   "smeltItems"
 ]);
 
+const GENERIC_PLAYER_PLACEHOLDERS = new Set([
+  "me",
+  "you",
+  "player",
+  "user",
+  "owner",
+  "speaker",
+  "<exact player name>"
+]);
+
 const ALL_REFLEXES = [
   hazardAvoid,
   emergencyFlee,
@@ -129,11 +139,13 @@ const ALLOWED_AI_SKILL_IDS = new Set(Object.keys(DECISION_SKILL_MAP));
 const FAST_CHAT_SYSTEM =
   "You are a concise Minecraft survival NPC. Return ONLY JSON: " +
   '{"chat":"short natural reply <= 18 words or empty","skillId":"optional valid skill id or empty","args":{}} ' +
+  'If a player says come here or follow me, use followEntity with args: {"targetName":"<exact player name>"} (do not use moveTo without explicit coordinates). ' +
   `Valid skillId values: ${Array.from(ALLOWED_AI_SKILL_IDS).join(",")}.`;
 
 const HEAVY_PLAN_SYSTEM =
   "You are a Minecraft survival NPC planner. Return ONLY JSON: " +
   '{"chat":"short reply <= 16 words or empty","plan":[{"skillId":"valid_id","args":{}}]} ' +
+  'If a player says come here or follow me, use followEntity with args: {"targetName":"<exact player name>"} (do not use moveTo without explicit coordinates). ' +
   `Max ${MAX_PLAN_STEPS} steps. Valid skillId values: ${Array.from(ALLOWED_AI_SKILL_IDS).join(",")}.`;
 
 const LOOK_AHEAD_SYSTEM =
@@ -179,6 +191,31 @@ function getRealOnlinePlayers() {
   } catch {
     return [];
   }
+}
+
+function findOnlinePlayerByName(name, dimensionId = null) {
+  if (typeof name !== "string" || !name.trim()) return null;
+  const lower = name.trim().toLowerCase();
+  for (const player of getRealOnlinePlayers()) {
+    try {
+      if (!player.name || player.name.toLowerCase() !== lower) continue;
+      if (dimensionId !== null && player.dimension?.id !== dimensionId) continue;
+      return player;
+    } catch {}
+  }
+  return null;
+}
+
+function resolvePlayerTarget(ctx, rawName, trigger = {}) {
+  const trimmed = typeof rawName === "string" ? rawName.trim() : "";
+  const fallback =
+    trigger?.sender ?? ctx.memory?.ownerName ?? ctx.sensors?.nearestPlayer?.name ?? null;
+  const candidate =
+    !trimmed || GENERIC_PLAYER_PLACEHOLDERS.has(trimmed.toLowerCase()) ? fallback : trimmed;
+  if (typeof candidate !== "string" || !candidate.trim()) return null;
+
+  const matched = findOnlinePlayerByName(candidate);
+  return matched ? matched.name : candidate.trim();
 }
 
 function hasNearbyRealPlayer(ctx, radius = AI_ACTIVE_PLAYER_RADIUS) {
@@ -264,8 +301,33 @@ function maybeSummarizeMemory(ctx) {
     });
 }
 
+function sanitizeSkillArgs(ctx, skillId, rawArgs, trigger = {}) {
+  const sanitized =
+    rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? { ...rawArgs } : {};
+
+  if (skillId === "followEntity" || skillId === "lookAndEmote") {
+    if ("targetName" in sanitized) {
+      const resolved = resolvePlayerTarget(ctx, sanitized.targetName, trigger);
+      if (resolved) sanitized.targetName = resolved;
+      else delete sanitized.targetName;
+    }
+  } else if (skillId === "giveItem") {
+    if ("playerName" in sanitized) {
+      const resolved = resolvePlayerTarget(ctx, sanitized.playerName, trigger);
+      if (resolved) sanitized.playerName = resolved;
+      else delete sanitized.playerName;
+    }
+  } else if (skillId === "moveTo") {
+    if ("pos" in sanitized && (!sanitized.pos || typeof sanitized.pos !== "object")) {
+      delete sanitized.pos;
+    }
+  }
+
+  return sanitized;
+}
+
 function buildDefaultArgs(ctx, skillId, trigger = {}) {
-  const speaker = trigger?.sender ?? ctx.memory?.ownerName ?? ctx.sensors?.nearestPlayer?.name ?? null;
+  const speaker = resolvePlayerTarget(ctx, "", trigger);
   let botPos = null;
   try {
     botPos = ctx.bot?.location ? floorPos(ctx.bot.location) : null;
@@ -276,6 +338,8 @@ function buildDefaultArgs(ctx, skillId, trigger = {}) {
       return speaker ? { targetName: speaker } : {};
     case "lookAndEmote":
       return speaker ? { targetName: speaker } : {};
+    case "giveItem":
+      return speaker ? { playerName: speaker } : {};
     case "chopTree":
       return { count: 12 };
     case "mineVein":
@@ -286,8 +350,20 @@ function buildDefaultArgs(ctx, skillId, trigger = {}) {
       return { count: 3 };
     case "areaGuard":
       return { center: ctx.memory?.homePos ?? botPos, radius: 14 };
-    case "moveTo":
+    case "moveTo": {
+      if (trigger?.sender && ctx.dimension?.id) {
+        const senderPlayer = findOnlinePlayerByName(trigger.sender, ctx.dimension.id);
+        if (senderPlayer) {
+          try {
+            const loc = senderPlayer.location;
+            if (loc) {
+              return { pos: { x: loc.x, y: loc.y, z: loc.z }, range: 2.5 };
+            }
+          } catch {}
+        }
+      }
       return { pos: ctx.memory?.homePos ?? botPos, range: 2.5 };
+    }
     case "chestInteract":
       return { mode: "deposit" };
     case "virtualCraft": {
@@ -297,6 +373,13 @@ function buildDefaultArgs(ctx, skillId, trigger = {}) {
     default:
       return {};
   }
+}
+
+function mergeSkillArgs(ctx, skillId, rawArgs, trigger = {}) {
+  return {
+    ...buildDefaultArgs(ctx, skillId, trigger),
+    ...sanitizeSkillArgs(ctx, skillId, rawArgs, trigger)
+  };
 }
 
 function normalizePlanSteps(rawPlan) {
@@ -319,10 +402,7 @@ function startNextQueuedStep(ctx) {
   while (queue.length > 0) {
     const next = queue.shift();
     if (!next || !ALLOWED_AI_SKILL_IDS.has(next.skillId)) continue;
-    const mergedArgs = {
-      ...buildDefaultArgs(ctx, next.skillId),
-      ...(next.args ?? {})
-    };
+    const mergedArgs = mergeSkillArgs(ctx, next.skillId, next.args);
     const res = runner.startSkill(ctx, next.skillId, mergedArgs, { source: "plan_queue" });
     if (res.started) return true;
   }
@@ -428,12 +508,15 @@ async function runAiBrain(ctx, trigger = {}) {
         }
         const steps = normalizePlanSteps(planRes.data.plan);
         if (steps.length > 0) {
-          ctx.memory.planQueue = steps.slice(1);
+          ctx.memory.planQueue = steps.slice(1).map((step) => ({
+            skillId: step.skillId,
+            args: sanitizeSkillArgs(ctx, step.skillId, step.args, trigger)
+          }));
           const first = steps[0];
           const res = runner.startSkill(
             ctx,
             first.skillId,
-            { ...buildDefaultArgs(ctx, first.skillId, trigger), ...first.args },
+            mergeSkillArgs(ctx, first.skillId, first.args, trigger),
             { source: "heavy_plan", force: shouldInterrupt }
           );
           if (res.started) {
@@ -475,10 +558,7 @@ async function runAiBrain(ctx, trigger = {}) {
             chatRes.data.args && typeof chatRes.data.args === "object"
               ? chatRes.data.args
               : {};
-          const mergedArgs = {
-            ...buildDefaultArgs(ctx, chosenSkill, trigger),
-            ...rawArgs
-          };
+          const mergedArgs = mergeSkillArgs(ctx, chosenSkill, rawArgs, trigger);
           const started = runner.startSkill(ctx, chosenSkill, mergedArgs, {
             source: "fast_chat",
             force: Boolean(stage1.interruptCurrent?.yes)
@@ -777,6 +857,53 @@ function buildStatusText() {
   return lines.join("\n");
 }
 
+function buildDebugLines(arg) {
+  const targets = arg ? [findNpcByName(arg)].filter(Boolean) : Array.from(npcs.values());
+  if (targets.length === 0) {
+    return [
+      arg ? `§c[AI-NPC] No NPC named '${arg}'.` : "§e[AI-NPC] No active NPCs to debug."
+    ];
+  }
+
+  const lines = [];
+  for (const ctx of targets) {
+    let posStr = "unknown";
+    let onGround = "unknown";
+    try {
+      const loc = ctx.bot?.location;
+      if (loc) {
+        posStr = `(${loc.x.toFixed(1)},${loc.y.toFixed(1)},${loc.z.toFixed(1)})`;
+      }
+    } catch {}
+    try {
+      if (typeof ctx.bot?.isOnGround === "boolean") {
+        onGround = String(ctx.bot.isOnGround);
+      }
+    } catch {}
+
+    const activeSkill = ctx.activeSkill?.id ?? "idle";
+    let argsStr = "{}";
+    try {
+      argsStr = JSON.stringify(ctx.args ?? {});
+    } catch {}
+    let suspendedSkill = "none";
+    try {
+      suspendedSkill = runner.getSuspendedSkill?.(ctx.id)?.id ?? "none";
+    } catch {}
+    const lastFail = ctx.lastFailureReason ?? "none";
+    const recentChatCount = Array.isArray(ctx.memory?.recentChat)
+      ? ctx.memory.recentChat.length
+      : 0;
+
+    lines.push(
+      `§b[AI-NPC Debug] §f${ctx.name} (${ctx.id}) ` +
+        `pos=${posStr} isOnGround=${onGround} activeSkill=${activeSkill} args=${argsStr} ` +
+        `suspendedSkill=${suspendedSkill} lastFailureReason=${lastFail} recentChat=${recentChatCount}`
+    );
+  }
+  return lines;
+}
+
 function buildHelpText() {
   return (
     "§b[AI-NPC] Commands (use /npc or !npc):\n" +
@@ -784,7 +911,8 @@ function buildHelpText() {
     "§f/npc remove <name|all> §7- Despawn NPC(s)\n" +
     "§f/npc home [name] §7- Set home + scan bed/chest/furnace\n" +
     "§f/npc stop [name] §7- Stop active task and clear plan\n" +
-    "§f/npc status §7- Show NPC & AI quota stats"
+    "§f/npc status §7- Show NPC & AI quota stats\n" +
+    "§f/npc debug [name] §7- Print live diagnostics for NPC(s)"
   );
 }
 
@@ -856,6 +984,20 @@ function executeNpcAction(sender, reply, sub, arg) {
     return;
   }
 
+  if (action === "debug") {
+    const lines = buildDebugLines(arg);
+    for (const line of lines) {
+      const plain = stripColors(line);
+      if (sender) {
+        reply(line);
+        console.warn(plain);
+      } else {
+        console.warn(plain);
+      }
+    }
+    return;
+  }
+
   reply(buildHelpText());
 }
 
@@ -866,18 +1008,26 @@ function handleChatCommand(player, message) {
   executeNpcAction(player, (msg) => player.sendMessage(msg), sub, arg);
 }
 
-// Native slash command registration: /npc <spawn|remove|home|stop|status|help> [name]
+// Native slash command registration: /npc <spawn|remove|home|stop|status|debug|help> [name]
 // Works both in-game (with autocomplete) and in the BDS server console.
 if (system.beforeEvents?.startup) {
   system.beforeEvents.startup.subscribe((init) => {
     const reg = init.customCommandRegistry;
     if (!reg) return;
 
-    reg.registerEnum("ainpc:action", ["spawn", "remove", "home", "stop", "status", "help"]);
+    reg.registerEnum("ainpc:action", [
+      "spawn",
+      "remove",
+      "home",
+      "stop",
+      "status",
+      "debug",
+      "help"
+    ]);
     reg.registerCommand(
       {
         name: "ainpc:npc",
-        description: "Manage AI-NPC bots (spawn, remove, home, stop, status, help)",
+        description: "Manage AI-NPC bots (spawn, remove, home, stop, status, debug, help)",
         permissionLevel: CommandPermissionLevel.GameDirectors,
         cheatsRequired: false,
         mandatoryParameters: [
