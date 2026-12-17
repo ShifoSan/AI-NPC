@@ -1,0 +1,391 @@
+import { world } from "@minecraft/server";
+import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js";
+import {
+  dist,
+  getBlockSafe,
+  getContainer,
+  lookAtEntity,
+  moveDirectTo,
+  navigateTo,
+  selectItemMatching,
+  stopMoving
+} from "../../core/primitives.js";
+
+const BOW_ID = "minecraft:bow";
+const ARROW_ID = "minecraft:arrow";
+const MIN_RANGE = 8;
+const MAX_RANGE = 15;
+const URGENT_KITE_RANGE = 5.5;
+const MAX_TRACK_DIST = 32;
+const CHARGE_TICKS = 22;
+const POST_SHOT_COOLDOWN = 6;
+const NAV_REFRESH_TICKS = 8;
+const KILL_GRACE_TICKS = 50;
+
+// 3 fan angles * 3 block reads = max 9 block checks per kite pick (<= 24)
+const KITE_ANGLES_RAD = [0, 0.55, -0.55];
+
+function isEntityValid(entity) {
+  if (!entity) return false;
+  try {
+    if (typeof entity.isValid === "function") return entity.isValid();
+    if (typeof entity.isValid === "boolean") return entity.isValid;
+    return Boolean(entity.location);
+  } catch {
+    return false;
+  }
+}
+
+function getEntityHealth(entity) {
+  try {
+    const comp = entity?.getComponent?.("minecraft:health");
+    return typeof comp?.currentValue === "number" ? comp.currentValue : null;
+  } catch {
+    return null;
+  }
+}
+
+function isEntityAlive(entity) {
+  if (!isEntityValid(entity)) return false;
+  const hp = getEntityHealth(entity);
+  return hp === null || hp > 0;
+}
+
+function sameDimension(ctx, entity) {
+  try {
+    if (entity?.dimension && ctx?.dimension) {
+      return entity.dimension.id === ctx.dimension.id;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function hasItemInInventory(bot, typeId) {
+  try {
+    const container = getContainer(bot);
+    if (!container) return false;
+    for (let i = 0; i < container.size; i++) {
+      const item = container.getItem(i);
+      if (item && item.typeId === typeId && item.amount > 0) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function resolveTarget(ctx, targetId) {
+  if (!isEntityValid(ctx?.bot)) return null;
+
+  if (targetId) {
+    const sensorHostile = ctx.sensors?.nearestHostile;
+    if (sensorHostile?.id === targetId && isEntityAlive(sensorHostile) && sameDimension(ctx, sensorHostile)) {
+      return sensorHostile;
+    }
+
+    try {
+      const direct = world.getEntity?.(targetId);
+      if (isEntityAlive(direct) && sameDimension(ctx, direct)) {
+        return direct;
+      }
+    } catch {}
+
+    try {
+      const nearby = ctx.dimension?.getEntities?.({
+        location: ctx.bot.location,
+        maxDistance: MAX_TRACK_DIST + 8
+      });
+      if (nearby) {
+        for (const e of nearby) {
+          if (e?.id === targetId && isEntityAlive(e)) return e;
+        }
+      }
+    } catch {}
+
+    return null;
+  }
+
+  const nearest = ctx.sensors?.nearestHostile;
+  if (isEntityAlive(nearest) && nearest.id !== ctx.bot.id && sameDimension(ctx, nearest)) {
+    return nearest;
+  }
+
+  return null;
+}
+
+function isLava(block) {
+  const id = block?.typeId ?? "";
+  return id === "minecraft:lava" || id === "minecraft:flowing_lava";
+}
+
+function pickKitePoint(ctx, targetPos) {
+  const botPos = ctx.bot.location;
+  let dx = botPos.x - targetPos.x;
+  let dz = botPos.z - targetPos.z;
+  const len = Math.hypot(dx, dz);
+
+  if (len < 0.001) {
+    dx = 1;
+    dz = 0;
+  } else {
+    dx /= len;
+    dz /= len;
+  }
+
+  const baseAngle = Math.atan2(dz, dx);
+  const stepDist = 6;
+  const y = Math.floor(botPos.y);
+  let checks = 0;
+
+  for (const offset of KITE_ANGLES_RAD) {
+    const angle = baseAngle + offset;
+    const tx = botPos.x + Math.cos(angle) * stepDist;
+    const tz = botPos.z + Math.sin(angle) * stepDist;
+
+    const ground = getBlockSafe(ctx.dimension, { x: tx, y: y - 1, z: tz });
+    const feet = getBlockSafe(ctx.dimension, { x: tx, y, z: tz });
+    const head = getBlockSafe(ctx.dimension, { x: tx, y: y + 1, z: tz });
+    checks += 3;
+
+    if (!ground || !feet || !head) continue;
+    if (isLava(ground) || isLava(feet) || isLava(head)) continue;
+    if (ground.isSolid && !feet.isSolid && !head.isSolid) {
+      ctx.budget?.consumeScan?.(checks);
+      return { x: tx, y: botPos.y, z: tz };
+    }
+  }
+
+  ctx.budget?.consumeScan?.(checks);
+  return {
+    x: botPos.x + dx * stepDist,
+    y: botPos.y,
+    z: botPos.z + dz * stepDist
+  };
+}
+
+function stopUsingSafe(bot) {
+  try {
+    bot.stopUsingItem();
+  } catch {}
+}
+
+function setSprintingSafe(bot, value) {
+  try {
+    bot.isSprinting = value;
+  } catch {}
+}
+
+export default defineSkill({
+  id: "rangedEngage",
+  category: "combat",
+  priority: SkillPriority.COMBAT,
+  interruptible: true,
+  isReflex: false,
+  description: "Engages target with a bow at 8-15 blocks, kiting backward if rushed and charging for 22 ticks.",
+
+  canRun(ctx, args) {
+    if (!isEntityValid(ctx?.bot)) return false;
+    if (!hasItemInInventory(ctx.bot, BOW_ID)) return false;
+    if (!hasItemInInventory(ctx.bot, ARROW_ID)) return false;
+
+    const params = args ?? ctx.args ?? {};
+    return resolveTarget(ctx, params.targetId) !== null;
+  },
+
+  start(ctx, args) {
+    const params = args ?? ctx.args ?? {};
+    const state = ctx.skillState;
+
+    state.targetId = params.targetId ?? null;
+    state.target = resolveTarget(ctx, state.targetId);
+    if (!state.targetId && state.target?.id) {
+      state.targetId = state.target.id;
+    }
+
+    state.bowSlot = selectItemMatching(ctx.bot, (id) => id === BOW_ID);
+    state.charging = false;
+    state.chargeStartTick = -999;
+    state.nextShotTick = ctx.tick;
+    state.lastShotTick = -999;
+    state.shotsFired = 0;
+    state.lastNavTick = -999;
+    state.kitePos = null;
+  },
+
+  tick(ctx) {
+    if (!isEntityValid(ctx?.bot)) return SkillResult.failed("bot_invalid");
+
+    const bot = ctx.bot;
+    const state = ctx.skillState;
+
+    if (!hasItemInInventory(bot, BOW_ID)) {
+      if (state.charging) stopUsingSafe(bot);
+      state.charging = false;
+      return SkillResult.failed("no_bow");
+    }
+
+    if (!hasItemInInventory(bot, ARROW_ID)) {
+      if (state.charging) stopUsingSafe(bot);
+      state.charging = false;
+      return SkillResult.failed("no_arrows");
+    }
+
+    let target = state.target;
+    if (isEntityValid(target)) {
+      const hp = getEntityHealth(target);
+      if (hp !== null && hp <= 0) {
+        if (state.charging) stopUsingSafe(bot);
+        state.charging = false;
+        return SkillResult.success("target_eliminated");
+      }
+    } else {
+      const reacquired = state.targetId ? resolveTarget(ctx, state.targetId) : null;
+      if (reacquired) {
+        state.target = reacquired;
+        target = reacquired;
+      } else {
+        if (state.charging) stopUsingSafe(bot);
+        state.charging = false;
+        if (state.shotsFired > 0 && ctx.tick - state.lastShotTick <= KILL_GRACE_TICKS) {
+          return SkillResult.success("target_eliminated");
+        }
+        return SkillResult.failed("target_lost");
+      }
+    }
+
+    if (!sameDimension(ctx, target)) {
+      if (state.charging) stopUsingSafe(bot);
+      state.charging = false;
+      return SkillResult.failed("target_lost");
+    }
+
+    let d;
+    let targetPos;
+    try {
+      targetPos = target.location;
+      d = dist(bot.location, targetPos);
+    } catch {
+      if (state.charging) stopUsingSafe(bot);
+      state.charging = false;
+      return SkillResult.failed("target_lost");
+    }
+
+    if (d > MAX_TRACK_DIST) {
+      if (state.charging) stopUsingSafe(bot);
+      state.charging = false;
+      return SkillResult.failed("target_lost");
+    }
+
+    // Ensure bow stays equipped in hotbar
+    if (state.bowSlot === -1) {
+      state.bowSlot = selectItemMatching(bot, (id) => id === BOW_ID);
+      if (state.bowSlot === -1) return SkillResult.failed("no_bow");
+    } else {
+      try {
+        const current = getContainer(bot)?.getItem(state.bowSlot);
+        if (current?.typeId !== BOW_ID) {
+          state.bowSlot = selectItemMatching(bot, (id) => id === BOW_ID);
+          if (state.bowSlot === -1) return SkillResult.failed("no_bow");
+        } else {
+          bot.selectedSlotIndex = state.bowSlot;
+        }
+      } catch {}
+    }
+
+    // 1. Target too close (< 8 blocks): kite backward
+    if (d < MIN_RANGE) {
+      const chargeElapsed = state.charging ? ctx.tick - state.chargeStartTick : 0;
+
+      // Cancel early draw if target rushes inside 5.5 blocks so we can sprint away
+      if (d < URGENT_KITE_RANGE && state.charging && chargeElapsed < CHARGE_TICKS - 4) {
+        stopUsingSafe(bot);
+        state.charging = false;
+      }
+
+      if (!state.kitePos || ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
+        state.kitePos = pickKitePoint(ctx, targetPos);
+        state.lastNavTick = ctx.tick;
+      }
+
+      setSprintingSafe(bot, !state.charging && d < URGENT_KITE_RANGE);
+      moveDirectTo(ctx, state.kitePos, state.charging ? 0.85 : 1.15);
+      lookAtEntity(ctx, target);
+
+      if (state.charging && chargeElapsed >= CHARGE_TICKS) {
+        stopUsingSafe(bot);
+        state.charging = false;
+        state.shotsFired++;
+        state.lastShotTick = ctx.tick;
+        state.nextShotTick = ctx.tick + POST_SHOT_COOLDOWN;
+      }
+
+      return SkillResult.running();
+    }
+
+    // 2. Target too far (> 15 blocks): close distance into range
+    if (d > MAX_RANGE) {
+      if (state.charging) {
+        stopUsingSafe(bot);
+        state.charging = false;
+      }
+
+      setSprintingSafe(bot, d > MAX_RANGE + 3);
+      lookAtEntity(ctx, target);
+
+      if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
+        const nav = navigateTo(ctx, targetPos, 1.15);
+        if (!nav) {
+          moveDirectTo(ctx, targetPos, 1.15);
+        }
+        state.lastNavTick = ctx.tick;
+      }
+
+      return SkillResult.running();
+    }
+
+    // 3. Optimal engagement band (8-15 blocks): hold steady, aim, charge 22 ticks, release
+    state.kitePos = null;
+    setSprintingSafe(bot, false);
+    stopMoving(ctx);
+    lookAtEntity(ctx, target);
+
+    if (!state.charging) {
+      if (ctx.tick >= state.nextShotTick) {
+        try {
+          bot.selectedSlotIndex = state.bowSlot;
+          const started = bot.useItemInSlot(state.bowSlot);
+          if (started !== false) {
+            state.charging = true;
+            state.chargeStartTick = ctx.tick;
+          }
+        } catch {
+          return SkillResult.failed("bow_use_failed");
+        }
+      }
+      return SkillResult.running();
+    }
+
+    if (ctx.tick - state.chargeStartTick >= CHARGE_TICKS) {
+      stopUsingSafe(bot);
+      state.charging = false;
+      state.shotsFired++;
+      state.lastShotTick = ctx.tick;
+      state.nextShotTick = ctx.tick + POST_SHOT_COOLDOWN;
+    }
+
+    return SkillResult.running();
+  },
+
+  stop(ctx) {
+    if (ctx?.bot) {
+      stopUsingSafe(ctx.bot);
+      setSprintingSafe(ctx.bot, false);
+      stopMoving(ctx);
+    }
+    if (ctx?.skillState) {
+      ctx.skillState.charging = false;
+    }
+  }
+});
