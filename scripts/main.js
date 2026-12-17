@@ -1,0 +1,946 @@
+import { GameMode, system, world } from "@minecraft/server";
+import * as gametest from "@minecraft/server-gametest";
+
+import { createEmptySensors, SkillStatus } from "./core/contracts.js";
+import { dist, floorPos, getBlockSafe } from "./core/primitives.js";
+import { SkillRunner, TickBudgetManager } from "./core/scheduler.js";
+import { evaluateAutopilot, findMissingToolCraft } from "./core/autopilot.js";
+
+import { serializeState } from "./ai/stateSerializer.js";
+import {
+  configureDecisionBucket,
+  evaluateDecisions,
+  getDecisionBucketStatus
+} from "./ai/decisions.js";
+import {
+  clearQueue,
+  getRouterStats,
+  requestFastChat,
+  requestHeavyPlan,
+  requestLookAhead,
+  requestMemorySummary
+} from "./ai/llmRouter.js";
+
+// Reflexes
+import autoEat from "./reflexes/autoEat.js";
+import autoEquip from "./reflexes/autoEquip.js";
+import emergencyFlee from "./reflexes/emergencyFlee.js";
+import hazardAvoid from "./reflexes/hazardAvoid.js";
+import selfDefense from "./reflexes/selfDefense.js";
+import unstuckRecovery from "./reflexes/unstuckRecovery.js";
+
+// Skills
+import moveTo from "./skills/movement/moveTo.js";
+import followEntity from "./skills/movement/followEntity.js";
+import wanderExplore from "./skills/movement/wanderExplore.js";
+import chopTree from "./skills/gathering/chopTree.js";
+import mineVein from "./skills/gathering/mineVein.js";
+import collectDrops from "./skills/gathering/collectDrops.js";
+import meleeEngage from "./skills/combat/meleeEngage.js";
+import rangedEngage from "./skills/combat/rangedEngage.js";
+import shieldGuard from "./skills/combat/shieldGuard.js";
+import huntAnimal from "./skills/combat/huntAnimal.js";
+import areaGuard from "./skills/combat/areaGuard.js";
+import virtualCraft from "./skills/utility/virtualCraft.js";
+import smeltItems from "./skills/utility/smeltItems.js";
+import chestInteract from "./skills/utility/chestInteract.js";
+import giveItem from "./skills/utility/giveItem.js";
+import trashCleanup from "./skills/utility/trashCleanup.js";
+import sleepInBed from "./skills/utility/sleepInBed.js";
+import ambientChatter from "./skills/social/ambientChatter.js";
+import lookAndEmote from "./skills/social/lookAndEmote.js";
+
+const HARNESS_NAMESPACE = "ainpc";
+const HARNESS_NAME = "harness";
+const HARNESS_FULL_ID = `${HARNESS_NAMESPACE}:${HARNESS_NAME}`;
+
+const CHAT_HEAR_RADIUS = 24;
+const AI_ACTIVE_PLAYER_RADIUS = 96;
+const MAX_CHAT_HISTORY = 12;
+const SUMMARY_TRIGGER_COUNT = 10;
+const LOOK_AHEAD_COOLDOWN_TICKS = 300;
+const FALLBACK_IDLE_COOLDOWN_TICKS = 160;
+const MAX_PLAN_STEPS = 4;
+
+const LONG_RUNNING_SKILLS = new Set([
+  "chopTree",
+  "mineVein",
+  "huntAnimal",
+  "wanderExplore",
+  "areaGuard"
+]);
+
+const ARG_DEPENDENT_SKILLS = new Set([
+  "giveItem",
+  "virtualCraft",
+  "mineVein",
+  "smeltItems"
+]);
+
+const ALL_REFLEXES = [
+  hazardAvoid,
+  emergencyFlee,
+  autoEat,
+  selfDefense,
+  autoEquip,
+  unstuckRecovery
+];
+
+const ALL_SKILLS = [
+  moveTo,
+  followEntity,
+  wanderExplore,
+  chopTree,
+  mineVein,
+  collectDrops,
+  meleeEngage,
+  rangedEngage,
+  shieldGuard,
+  huntAnimal,
+  areaGuard,
+  virtualCraft,
+  smeltItems,
+  chestInteract,
+  giveItem,
+  trashCleanup,
+  sleepInBed,
+  ambientChatter,
+  lookAndEmote
+];
+
+// Exclude ambientChatter from AI choice menu; it is fired locally at zero token cost.
+const DECISION_SKILL_MAP = Object.freeze(
+  Object.fromEntries(
+    ALL_SKILLS.filter((s) => s.id !== "ambientChatter").map((s) => [s.id, s.description])
+  )
+);
+
+const ALLOWED_AI_SKILL_IDS = new Set(Object.keys(DECISION_SKILL_MAP));
+
+const FAST_CHAT_SYSTEM =
+  "You are a concise Minecraft survival NPC. Return ONLY JSON: " +
+  '{"chat":"short natural reply <= 18 words or empty","skillId":"optional valid skill id or empty","args":{}} ' +
+  `Valid skillId values: ${Array.from(ALLOWED_AI_SKILL_IDS).join(",")}.`;
+
+const HEAVY_PLAN_SYSTEM =
+  "You are a Minecraft survival NPC planner. Return ONLY JSON: " +
+  '{"chat":"short reply <= 16 words or empty","plan":[{"skillId":"valid_id","args":{}}]} ' +
+  `Max ${MAX_PLAN_STEPS} steps. Valid skillId values: ${Array.from(ALLOWED_AI_SKILL_IDS).join(",")}.`;
+
+const LOOK_AHEAD_SYSTEM =
+  "You are a Minecraft NPC look-ahead planner. Pick the single best next task after the current skill finishes. " +
+  'Return ONLY JSON: {"skillId":"valid_id","args":{}}. ' +
+  `Valid skillId values: ${Array.from(ALLOWED_AI_SKILL_IDS).join(",")}.`;
+
+const MEMORY_SUMMARY_SYSTEM =
+  "Summarize the NPC's recent player interactions and goals into one compact sentence (<= 24 words). " +
+  'Return ONLY JSON: {"summary":"..."}';
+
+// Decisions API free tier supports 200 RPM; cap locally at 180 RPM for safety headroom.
+configureDecisionBucket({ capacity: 20, refillPerMinute: 180 });
+
+const npcs = new Map(); // npcId -> ctx
+const botEntityToNpcId = new Map(); // entity.id -> npcId
+const pendingSpawns = []; // { name, pos, dimension, ownerName, requestedBy }
+
+let activeHarnessTest = null;
+let harnessBootRequested = false;
+let npcSeq = 1;
+
+function isEntityValid(entity) {
+  if (!entity) return false;
+  try {
+    if (typeof entity.isValid === "function") return entity.isValid();
+    if (typeof entity.isValid === "boolean") return entity.isValid;
+    return Boolean(entity.location);
+  } catch {
+    return false;
+  }
+}
+
+function getRealOnlinePlayers() {
+  try {
+    return world
+      .getAllPlayers()
+      .filter((p) => isEntityValid(p) && !botEntityToNpcId.has(p.id));
+  } catch {
+    return [];
+  }
+}
+
+function hasNearbyRealPlayer(ctx, radius = AI_ACTIVE_PLAYER_RADIUS) {
+  if (!isEntityValid(ctx?.bot)) return false;
+  const players = getRealOnlinePlayers();
+  if (players.length === 0) return false;
+
+  let botPos;
+  try {
+    botPos = ctx.bot.location;
+  } catch {
+    return false;
+  }
+
+  for (const player of players) {
+    try {
+      if (player.dimension?.id !== ctx.dimension?.id) continue;
+      if (dist(botPos, player.location) <= radius) return true;
+    } catch {}
+  }
+  return false;
+}
+
+function broadcastNpcChat(name, text) {
+  const clean = String(text ?? "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 160);
+  if (!clean) return;
+  try {
+    world.sendMessage(`<${name}> ${clean}`);
+  } catch {}
+}
+
+function emitAmbientEvent(ctx, event) {
+  if (!ctx || !event) return false;
+  try {
+    if (!ambientChatter.canRun(ctx, { event })) return false;
+    ambientChatter.tick(ctx, { event });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function pushChatMemory(ctx, sender, text) {
+  const clean = String(text ?? "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 120);
+  if (!clean) return;
+  if (!Array.isArray(ctx.memory.recentChat)) ctx.memory.recentChat = [];
+  ctx.memory.recentChat.push({ sender, text: clean, tick: system.currentTick });
+  while (ctx.memory.recentChat.length > MAX_CHAT_HISTORY) {
+    ctx.memory.recentChat.shift();
+  }
+  maybeSummarizeMemory(ctx);
+}
+
+function maybeSummarizeMemory(ctx) {
+  if (ctx.memory.summaryPending) return;
+  if (!Array.isArray(ctx.memory.recentChat) || ctx.memory.recentChat.length < SUMMARY_TRIGGER_COUNT) {
+    return;
+  }
+
+  ctx.memory.summaryPending = true;
+  const older = ctx.memory.recentChat.slice(0, -3);
+  const prompt = JSON.stringify({
+    prev: ctx.memory.summary || "",
+    lines: older.map((m) => `${m.sender}: ${m.text}`)
+  });
+
+  requestMemorySummary({
+    npcId: ctx.id,
+    systemInstruction: MEMORY_SUMMARY_SYSTEM,
+    prompt,
+    generationConfig: { temperature: 0.2, maxOutputTokens: 80 }
+  })
+    .then((res) => {
+      const summary = res?.data?.summary;
+      if (typeof summary === "string" && summary.trim()) {
+        ctx.memory.summary = summary.trim().slice(0, 160);
+        ctx.memory.recentChat = ctx.memory.recentChat.slice(-3);
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      ctx.memory.summaryPending = false;
+    });
+}
+
+function buildDefaultArgs(ctx, skillId, trigger = {}) {
+  const speaker = trigger?.sender ?? ctx.memory?.ownerName ?? ctx.sensors?.nearestPlayer?.name ?? null;
+  let botPos = null;
+  try {
+    botPos = ctx.bot?.location ? floorPos(ctx.bot.location) : null;
+  } catch {}
+
+  switch (skillId) {
+    case "followEntity":
+      return speaker ? { targetName: speaker } : {};
+    case "lookAndEmote":
+      return speaker ? { targetName: speaker } : {};
+    case "chopTree":
+      return { count: 12 };
+    case "mineVein":
+      return { resource: "stone", count: 12 };
+    case "collectDrops":
+      return { radius: 14 };
+    case "huntAnimal":
+      return { count: 3 };
+    case "areaGuard":
+      return { center: ctx.memory?.homePos ?? botPos, radius: 14 };
+    case "moveTo":
+      return { pos: ctx.memory?.homePos ?? botPos, range: 2.5 };
+    case "chestInteract":
+      return { mode: "deposit" };
+    case "virtualCraft": {
+      const craftItem = findMissingToolCraft(ctx.sensors?.inventoryCounts) ?? "planks";
+      return { item: craftItem, count: 1 };
+    }
+    default:
+      return {};
+  }
+}
+
+function normalizePlanSteps(rawPlan) {
+  if (!Array.isArray(rawPlan)) return [];
+  const steps = [];
+  for (const step of rawPlan) {
+    if (steps.length >= MAX_PLAN_STEPS) break;
+    const skillId = typeof step?.skillId === "string" ? step.skillId.trim() : "";
+    if (!ALLOWED_AI_SKILL_IDS.has(skillId)) continue;
+    const args = step?.args && typeof step.args === "object" ? step.args : {};
+    steps.push({ skillId, args });
+  }
+  return steps;
+}
+
+function startNextQueuedStep(ctx) {
+  const queue = ctx.memory?.planQueue;
+  if (!Array.isArray(queue) || queue.length === 0) return false;
+
+  while (queue.length > 0) {
+    const next = queue.shift();
+    if (!next || !ALLOWED_AI_SKILL_IDS.has(next.skillId)) continue;
+    const mergedArgs = {
+      ...buildDefaultArgs(ctx, next.skillId),
+      ...(next.args ?? {})
+    };
+    const res = runner.startSkill(ctx, next.skillId, mergedArgs, { source: "plan_queue" });
+    if (res.started) return true;
+  }
+  return false;
+}
+
+function scheduleLookAhead(ctx, activeSkillId) {
+  if (!LONG_RUNNING_SKILLS.has(activeSkillId)) return;
+  if (ctx.memory.planQueue.length > 0) return;
+  if (ctx.tick - ctx.memory.lastLookAheadTick < LOOK_AHEAD_COOLDOWN_TICKS) return;
+  if (!hasNearbyRealPlayer(ctx)) return;
+
+  ctx.memory.lastLookAheadTick = ctx.tick;
+  const compact = serializeState(ctx, { currentSkill: activeSkillId });
+  const prompt = ctx.memory.summary
+    ? `state:${compact}\nmem:${ctx.memory.summary}`
+    : compact;
+
+  requestLookAhead({
+    npcId: ctx.id,
+    systemInstruction: LOOK_AHEAD_SYSTEM,
+    prompt,
+    generationConfig: { temperature: 0.3, maxOutputTokens: 90 }
+  })
+    .then((res) => {
+      if (!npcs.has(ctx.id)) return;
+      const skillId = typeof res?.data?.skillId === "string" ? res.data.skillId.trim() : "";
+      if (!ALLOWED_AI_SKILL_IDS.has(skillId)) return;
+      const args = res.data.args && typeof res.data.args === "object" ? res.data.args : {};
+      if (ctx.memory.planQueue.length === 0) {
+        ctx.memory.planQueue.push({ skillId, args });
+      }
+    })
+    .catch(() => {});
+}
+
+function fallbackAfterAiUnavailable(ctx, trigger) {
+  const failReason = trigger?.result?.reason ?? ctx.lastFailureReason ?? "";
+  if (failReason === "bed_broken" || failReason === "no_bed") {
+    emitAmbientEvent(ctx, "broken_bed");
+  } else if (failReason === "no_chest" || failReason === "chest_missing") {
+    emitAmbientEvent(ctx, "missing_home_chest");
+  }
+
+  if (ctx.tick - ctx.memory.lastDecisionFailTick < FALLBACK_IDLE_COOLDOWN_TICKS) {
+    return;
+  }
+  ctx.memory.lastDecisionFailTick = ctx.tick;
+
+  if (runner.isIdle(ctx.id)) {
+    runner.startSkill(ctx, "wanderExplore", {}, { source: "fallback" });
+  }
+}
+
+async function runAiBrain(ctx, trigger = {}) {
+  if (!npcs.has(ctx.id) || !isEntityValid(ctx.bot)) return;
+  if (!hasNearbyRealPlayer(ctx)) return;
+
+  runner.setDecisionPending(ctx.id, true, system.currentTick);
+  try {
+    const compact = serializeState(ctx, {
+      failureReason: trigger?.result?.reason ?? ctx.lastFailureReason ?? null
+    });
+
+    const stage1 = await evaluateDecisions(compact, DECISION_SKILL_MAP, { timeoutSec: 5 });
+    if (!npcs.has(ctx.id) || !isEntityValid(ctx.bot)) return;
+
+    if (!stage1) {
+      fallbackAfterAiUnavailable(ctx, trigger);
+      return;
+    }
+
+    const isChatTrigger = trigger?.reason === "player_chat";
+    const pickedId = stage1.nextSkill?.id ?? null;
+    const pickedConfidence = stage1.nextSkill?.confidence ?? 0;
+    const shouldInterrupt = Boolean(stage1.interruptCurrent?.yes || runner.isIdle(ctx.id));
+    const wantsChat = Boolean(stage1.shouldChat?.yes || isChatTrigger);
+    const needsHeavy = Boolean(
+      stage1.needsHeavyPlan?.yes ||
+        ctx.memory.consecutiveFailures >= 2 ||
+        (pickedConfidence < 0.55 && isChatTrigger)
+    );
+
+    const promptWithMem = ctx.memory.summary
+      ? `state:${compact}\nmem:${ctx.memory.summary}`
+      : compact;
+
+    // Path A: Heavy multi-step planning (Gemini 3.5 / 3.1 Flash Lite)
+    if (needsHeavy) {
+      const planRes = await requestHeavyPlan({
+        npcId: ctx.id,
+        isPlayerChat: isChatTrigger,
+        systemInstruction: HEAVY_PLAN_SYSTEM,
+        prompt: promptWithMem,
+        generationConfig: { temperature: 0.3, maxOutputTokens: 200 }
+      });
+
+      if (!npcs.has(ctx.id) || !isEntityValid(ctx.bot)) return;
+
+      if (planRes?.data) {
+        if (typeof planRes.data.chat === "string" && planRes.data.chat.trim()) {
+          ctx.emitChat(planRes.data.chat);
+        }
+        const steps = normalizePlanSteps(planRes.data.plan);
+        if (steps.length > 0) {
+          ctx.memory.planQueue = steps.slice(1);
+          const first = steps[0];
+          const res = runner.startSkill(
+            ctx,
+            first.skillId,
+            { ...buildDefaultArgs(ctx, first.skillId, trigger), ...first.args },
+            { source: "heavy_plan", force: shouldInterrupt }
+          );
+          if (res.started) {
+            ctx.memory.consecutiveFailures = 0;
+            return;
+          }
+        }
+      }
+    }
+
+    // Path B: Fast player reply + argument extraction (Gemma 4 26B)
+    const needsArgsFromChat =
+      isChatTrigger && pickedId && ARG_DEPENDENT_SKILLS.has(pickedId);
+
+    if (wantsChat || needsArgsFromChat) {
+      const chatRes = await requestFastChat({
+        npcId: ctx.id,
+        systemInstruction: FAST_CHAT_SYSTEM,
+        prompt: promptWithMem,
+        generationConfig: { temperature: 0.35, maxOutputTokens: 120 }
+      });
+
+      if (!npcs.has(ctx.id) || !isEntityValid(ctx.bot)) return;
+
+      if (chatRes?.data) {
+        if (typeof chatRes.data.chat === "string" && chatRes.data.chat.trim()) {
+          ctx.emitChat(chatRes.data.chat);
+        }
+
+        const chatSkill =
+          typeof chatRes.data.skillId === "string" &&
+          ALLOWED_AI_SKILL_IDS.has(chatRes.data.skillId.trim())
+            ? chatRes.data.skillId.trim()
+            : null;
+        const chosenSkill = chatSkill ?? pickedId;
+
+        if (chosenSkill && ALLOWED_AI_SKILL_IDS.has(chosenSkill) && shouldInterrupt) {
+          const rawArgs =
+            chatRes.data.args && typeof chatRes.data.args === "object"
+              ? chatRes.data.args
+              : {};
+          const mergedArgs = {
+            ...buildDefaultArgs(ctx, chosenSkill, trigger),
+            ...rawArgs
+          };
+          const started = runner.startSkill(ctx, chosenSkill, mergedArgs, {
+            source: "fast_chat",
+            force: Boolean(stage1.interruptCurrent?.yes)
+          });
+          if (started.started) {
+            scheduleLookAhead(ctx, chosenSkill);
+            return;
+          }
+        }
+      }
+    }
+
+    // Path C: Direct zero-output-token Stage 1 choice execution
+    if (pickedId && ALLOWED_AI_SKILL_IDS.has(pickedId) && shouldInterrupt) {
+      const args = buildDefaultArgs(ctx, pickedId, trigger);
+      const started = runner.startSkill(ctx, pickedId, args, {
+        source: "decision",
+        force: Boolean(stage1.interruptCurrent?.yes)
+      });
+      if (started.started) {
+        scheduleLookAhead(ctx, pickedId);
+        return;
+      }
+    }
+
+    fallbackAfterAiUnavailable(ctx, trigger);
+  } catch {
+    fallbackAfterAiUnavailable(ctx, trigger);
+  } finally {
+    if (npcs.has(ctx.id)) {
+      runner.setDecisionPending(ctx.id, false, system.currentTick);
+    }
+  }
+}
+
+const budgetManager = new TickBudgetManager({ maxNpcsPerTick: 2, maxScanCostPerNpc: 24 });
+
+const runner = new SkillRunner({
+  skills: ALL_SKILLS,
+  reflexes: ALL_REFLEXES,
+  budgetManager,
+  sensorRefreshInterval: 10,
+  decisionCooldownTicks: 40,
+  autopilotFailureBackoffTicks: 120,
+  autopilot: evaluateAutopilot,
+  onSkillFinished(ctx, result) {
+    ctx.lastResult = result;
+
+    if (result.status === SkillStatus.FAILED) {
+      ctx.lastFailureReason = result.reason ?? "unknown";
+      if (!result.isReflex) ctx.memory.consecutiveFailures++;
+
+      if (result.reason === "bed_broken" || result.reason === "no_bed") {
+        emitAmbientEvent(ctx, "broken_bed");
+      } else if (result.reason === "no_chest" || result.reason === "chest_missing") {
+        emitAmbientEvent(ctx, "missing_home_chest");
+      }
+    } else if (result.status === SkillStatus.SUCCESS) {
+      ctx.lastFailureReason = null;
+      if (!result.isReflex) ctx.memory.consecutiveFailures = 0;
+
+      if (result.skillId === "trashCleanup") {
+        emitAmbientEvent(ctx, "throw_trash");
+      }
+
+      // Immediately continue any staged multi-step or look-ahead plan at 0 extra calls.
+      if (!result.isReflex && ctx.memory.planQueue.length > 0) {
+        startNextQueuedStep(ctx);
+      }
+    }
+  },
+  onNeedDecision(ctx, trigger) {
+    if (!hasNearbyRealPlayer(ctx)) return;
+    if (startNextQueuedStep(ctx)) return;
+    runAiBrain(ctx, trigger);
+  }
+});
+
+function createNpcContext(bot, name, ownerName, spawnPos) {
+  const id = `npc_${npcSeq++}`;
+  const ctx = {
+    id,
+    name,
+    bot,
+    test: activeHarnessTest,
+    dimension: bot.dimension,
+    tick: system.currentTick,
+    sensors: createEmptySensors(),
+    memory: {
+      homePos: floorPos(spawnPos),
+      bedPos: null,
+      chestPos: null,
+      furnacePos: null,
+      ownerName: ownerName ?? null,
+      teamId: null,
+      recentChat: [],
+      planQueue: [],
+      summary: "",
+      summaryPending: false,
+      lastChatTick: -999,
+      lastLookAheadTick: -999,
+      lastDecisionFailTick: -999,
+      consecutiveFailures: 0
+    },
+    skillState: {},
+    activeSkill: null,
+    args: {},
+    lastFailureReason: null,
+    lastResult: null,
+    emitChat(text) {
+      ctx.memory.lastChatTick = system.currentTick;
+      broadcastNpcChat(ctx.name, text);
+      pushChatMemory(ctx, ctx.name, text);
+    }
+  };
+  return ctx;
+}
+
+function scanHomeWorkstations(ctx, centerPos) {
+  const origin = floorPos(centerPos);
+  for (let dy = -2; dy <= 2; dy++) {
+    for (let dx = -6; dx <= 6; dx++) {
+      for (let dz = -6; dz <= 6; dz++) {
+        const pos = { x: origin.x + dx, y: origin.y + dy, z: origin.z + dz };
+        const block = getBlockSafe(ctx.dimension, pos);
+        if (!block) continue;
+        const id = block.typeId;
+        if (!ctx.memory.bedPos && (id === "minecraft:bed" || id.endsWith("_bed"))) {
+          ctx.memory.bedPos = pos;
+        } else if (
+          !ctx.memory.chestPos &&
+          (id === "minecraft:chest" || id === "minecraft:barrel" || id === "minecraft:trapped_chest")
+        ) {
+          ctx.memory.chestPos = pos;
+        } else if (
+          !ctx.memory.furnacePos &&
+          (id === "minecraft:furnace" || id === "minecraft:lit_furnace" || id === "minecraft:blast_furnace")
+        ) {
+          ctx.memory.furnacePos = pos;
+        }
+      }
+    }
+  }
+}
+
+function spawnQueuedNpc(req) {
+  if (!activeHarnessTest) return false;
+
+  let bot;
+  try {
+    bot = activeHarnessTest.spawnSimulatedPlayer(
+      { x: 0, y: 1, z: 0 },
+      req.name,
+      GameMode.Survival
+    );
+  } catch (err) {
+    req.requestedBy?.sendMessage?.(`§c[AI-NPC] Spawn failed: ${err}`);
+    return false;
+  }
+
+  try {
+    bot.teleport(req.pos, { dimension: req.dimension });
+  } catch {}
+
+  const ctx = createNpcContext(bot, req.name, req.ownerName, req.pos);
+  scanHomeWorkstations(ctx, req.pos);
+
+  npcs.set(ctx.id, ctx);
+  if (bot.id) botEntityToNpcId.set(bot.id, ctx.id);
+  runner.registerNpc(ctx);
+
+  req.requestedBy?.sendMessage?.(`§a[AI-NPC] Spawned ${ctx.name} (${ctx.id}).`);
+  return true;
+}
+
+function removeNpc(ctx) {
+  if (!ctx) return;
+  runner.unregisterNpc(ctx.id, ctx);
+  if (ctx.bot?.id) botEntityToNpcId.delete(ctx.bot.id);
+  npcs.delete(ctx.id);
+  try {
+    ctx.bot?.disconnect?.();
+  } catch {}
+}
+
+function findNpcByName(nameQuery) {
+  if (!nameQuery) return null;
+  const lower = nameQuery.trim().toLowerCase();
+  for (const ctx of npcs.values()) {
+    if (ctx.name.toLowerCase() === lower || ctx.id.toLowerCase() === lower) {
+      return ctx;
+    }
+  }
+  return null;
+}
+
+// Persistent GameTest harness that keeps a live Test handle for SimulatedPlayer spawning.
+gametest
+  .register(HARNESS_NAMESPACE, HARNESS_NAME, (test) => {
+    activeHarnessTest = test;
+    harnessBootRequested = false;
+
+    while (pendingSpawns.length > 0) {
+      spawnQueuedNpc(pendingSpawns.shift());
+    }
+  })
+  .maxTicks(2147483647)
+  .structureName(HARNESS_FULL_ID)
+  .padding(0);
+
+function requestNpcSpawn(player, rawName) {
+  const name = (rawName || `NPC_${npcSeq}`).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 16) || `NPC_${npcSeq}`;
+  const req = {
+    name,
+    pos: {
+      x: player.location.x + 1.5,
+      y: player.location.y,
+      z: player.location.z + 1.5
+    },
+    dimension: player.dimension,
+    ownerName: player.name,
+    requestedBy: player
+  };
+
+  if (activeHarnessTest) {
+    spawnQueuedNpc(req);
+    return;
+  }
+
+  pendingSpawns.push(req);
+  if (!harnessBootRequested) {
+    harnessBootRequested = true;
+    player.sendMessage(`§e[AI-NPC] Starting GameTest harness (${HARNESS_FULL_ID})...`);
+    try {
+      player.dimension.runCommand(`gametest run ${HARNESS_FULL_ID}`);
+    } catch {
+      harnessBootRequested = false;
+      player.sendMessage(
+        `§c[AI-NPC] Could not auto-start harness. Run /gametest run ${HARNESS_FULL_ID} after creating structure ${HARNESS_FULL_ID}.`
+      );
+    }
+  }
+}
+
+function handleNpcCommand(player, message) {
+  const parts = message.trim().split(/\s+/);
+  const sub = (parts[1] ?? "help").toLowerCase();
+  const arg = parts[2];
+
+  if (sub === "spawn") {
+    requestNpcSpawn(player, arg);
+    return;
+  }
+
+  if (sub === "remove" || sub === "despawn") {
+    if (!arg) {
+      player.sendMessage("§eUsage: !npc remove <name|all>");
+      return;
+    }
+    if (arg.toLowerCase() === "all") {
+      const count = npcs.size;
+      for (const ctx of Array.from(npcs.values())) removeNpc(ctx);
+      clearQueue();
+      player.sendMessage(`§a[AI-NPC] Removed ${count} NPC(s).`);
+      return;
+    }
+    const target = findNpcByName(arg);
+    if (!target) {
+      player.sendMessage(`§c[AI-NPC] No NPC named '${arg}'.`);
+      return;
+    }
+    removeNpc(target);
+    player.sendMessage(`§a[AI-NPC] Removed ${target.name}.`);
+    return;
+  }
+
+  if (sub === "home") {
+    const targets = arg ? [findNpcByName(arg)].filter(Boolean) : Array.from(npcs.values());
+    if (targets.length === 0) {
+      player.sendMessage("§c[AI-NPC] No matching NPC found.");
+      return;
+    }
+    const pos = floorPos(player.location);
+    for (const ctx of targets) {
+      ctx.memory.homePos = pos;
+      ctx.memory.bedPos = null;
+      ctx.memory.chestPos = null;
+      ctx.memory.furnacePos = null;
+      scanHomeWorkstations(ctx, pos);
+    }
+    player.sendMessage(
+      `§a[AI-NPC] Set home (${pos.x}, ${pos.y}, ${pos.z}) for ${targets.length} NPC(s).`
+    );
+    return;
+  }
+
+  if (sub === "stop") {
+    const targets = arg ? [findNpcByName(arg)].filter(Boolean) : Array.from(npcs.values());
+    for (const ctx of targets) {
+      ctx.memory.planQueue = [];
+      runner.stopSkill(ctx);
+    }
+    player.sendMessage(`§a[AI-NPC] Stopped ${targets.length} NPC(s).`);
+    return;
+  }
+
+  if (sub === "status") {
+    const bucket = getDecisionBucketStatus();
+    const router = getRouterStats();
+    const lines = [
+      `§b[AI-NPC] Active: ${npcs.size} | Harness: ${activeHarnessTest ? "ready" : "not started"}`,
+      `§7Decisions bucket: ${bucket.tokens}/${bucket.capacity} | LLM queue: ${router.queued} (in-flight: ${router.inFlight})`
+    ];
+    for (const ctx of npcs.values()) {
+      const sk = ctx.activeSkill?.id ?? "idle";
+      lines.push(
+        `§f- ${ctx.name} (${ctx.id}): HP ${Math.round(ctx.sensors.hp)}/${Math.round(ctx.sensors.maxHp)} | skill=${sk} | queued=${ctx.memory.planQueue.length}`
+      );
+    }
+    player.sendMessage(lines.join("\n"));
+    return;
+  }
+
+  player.sendMessage(
+    "§b[AI-NPC] Commands:\n" +
+      "§f!npc spawn <name> §7- Spawn an AI NPC near you\n" +
+      "§f!npc remove <name|all> §7- Despawn NPC(s)\n" +
+      "§f!npc home [name] §7- Set home + scan bed/chest/furnace\n" +
+      "§f!npc stop [name] §7- Stop active task and clear plan\n" +
+      "§f!npc status §7- Show NPC & AI quota stats"
+  );
+}
+
+function handlePlayerChat(sender, message) {
+  if (!isEntityValid(sender) || botEntityToNpcId.has(sender.id)) return;
+  if (npcs.size === 0) return;
+
+  const msgLower = message.toLowerCase();
+  const addressed = [];
+  const nearby = [];
+
+  for (const ctx of npcs.values()) {
+    if (!isEntityValid(ctx.bot)) continue;
+    if (ctx.dimension?.id !== sender.dimension?.id) continue;
+
+    let d = Infinity;
+    try {
+      d = dist(ctx.bot.location, sender.location);
+    } catch {
+      continue;
+    }
+
+    const mentioned = msgLower.includes(ctx.name.toLowerCase());
+    if (mentioned) {
+      addressed.push({ ctx, d });
+    } else if (d <= CHAT_HEAR_RADIUS) {
+      nearby.push({ ctx, d });
+    }
+  }
+
+  // Prefer directly named NPCs; otherwise wake only the closest nearby NPC to conserve quota.
+  let recipients = addressed.map((e) => e.ctx);
+  if (recipients.length === 0 && nearby.length > 0) {
+    nearby.sort((a, b) => a.d - b.d);
+    recipients = [nearby[0].ctx];
+  }
+
+  for (const ctx of recipients) {
+    pushChatMemory(ctx, sender.name, message);
+    runAiBrain(ctx, {
+      reason: "player_chat",
+      sender: sender.name,
+      message,
+      tick: system.currentTick
+    });
+  }
+}
+
+// Chat listener: intercept !npc commands cleanly, route regular player chat to nearby NPCs.
+if (world.beforeEvents?.chatSend) {
+  world.beforeEvents.chatSend.subscribe((ev) => {
+    const msg = String(ev.message ?? "");
+    const sender = ev.sender;
+
+    if (msg.trim().toLowerCase().startsWith("!npc")) {
+      ev.cancel = true;
+      system.run(() => handleNpcCommand(sender, msg));
+      return;
+    }
+
+    system.run(() => handlePlayerChat(sender, msg));
+  });
+} else if (world.afterEvents?.chatSend) {
+  world.afterEvents.chatSend.subscribe((ev) => {
+    const msg = String(ev.message ?? "");
+    if (msg.trim().toLowerCase().startsWith("!npc")) {
+      handleNpcCommand(ev.sender, msg);
+      return;
+    }
+    handlePlayerChat(ev.sender, msg);
+  });
+}
+
+// Damage listener: feeds selfDefense and emergencyFlee reflexes immediately.
+world.afterEvents.entityHurt.subscribe((ev) => {
+  const npcId = botEntityToNpcId.get(ev.hurtEntity?.id);
+  if (!npcId) return;
+  const ctx = npcs.get(npcId);
+  if (!ctx) return;
+
+  const attacker = ev.damageSource?.damagingEntity ?? null;
+  runner.recordDamage(ctx, attacker, system.currentTick);
+
+  if (ctx.sensors.hp <= ctx.sensors.maxHp * 0.4) {
+    emitAmbientEvent(ctx, "call_help");
+  }
+});
+
+// Death listener: zero-token killer taunts, death reactions, and dead NPC cleanup.
+world.afterEvents.entityDie.subscribe((ev) => {
+  const dead = ev.deadEntity;
+  const killer = ev.damageSource?.damagingEntity ?? null;
+
+  const deadNpcId = botEntityToNpcId.get(dead?.id);
+  if (deadNpcId) {
+    const ctx = npcs.get(deadNpcId);
+    if (ctx) {
+      runner.unregisterNpc(ctx.id, ctx);
+      botEntityToNpcId.delete(dead.id);
+      npcs.delete(ctx.id);
+    }
+    return;
+  }
+
+  const killerNpcId = botEntityToNpcId.get(killer?.id);
+  if (killerNpcId) {
+    const killerCtx = npcs.get(killerNpcId);
+    if (killerCtx) emitAmbientEvent(killerCtx, "killer_taunt");
+  }
+
+  if (dead?.typeId === "minecraft:player") {
+    for (const ctx of npcs.values()) {
+      if (!isEntityValid(ctx.bot)) continue;
+      try {
+        if (
+          ctx.dimension?.id === dead.dimension?.id &&
+          dist(ctx.bot.location, dead.location) <= CHAT_HEAR_RADIUS
+        ) {
+          emitAmbientEvent(ctx, "death_reaction");
+          break;
+        }
+      } catch {}
+    }
+  }
+});
+
+// Main 20-TPS tick loop (pauses completely when no real players are online).
+system.runInterval(() => {
+  if (npcs.size === 0) return;
+
+  const tick = system.currentTick;
+  const activeContexts = [];
+
+  for (const ctx of Array.from(npcs.values())) {
+    if (!isEntityValid(ctx.bot)) {
+      removeNpc(ctx);
+      continue;
+    }
+    ctx.dimension = ctx.bot.dimension;
+    ctx.tick = tick;
+    activeContexts.push(ctx);
+  }
+
+  if (activeContexts.length === 0) return;
+  if (getRealOnlinePlayers().length === 0) return;
+
+  runner.tickAll(activeContexts, tick);
+}, 1);
