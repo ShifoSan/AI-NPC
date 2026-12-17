@@ -28,7 +28,7 @@ const PROTECTED_SUFFIXES = [
 
 const PROTECTED_PREFIXES = ["minecraft:raw_", "minecraft:cooked_"];
 
-const PROTECTED_EXACT = new Set([
+const PROTECTED_SET = new Set([
   "minecraft:bow",
   "minecraft:crossbow",
   "minecraft:shield",
@@ -65,9 +65,7 @@ const PROTECTED_EXACT = new Set([
   "minecraft:wheat",
   "minecraft:water_bucket",
   "minecraft:totem_of_undying"
-];
-
-const PROTECTED_SET = new Set(PROTECTED_EXACT);
+]);
 
 // Clutter items and max amount to retain in inventory (0 = drop all)
 const CLUTTER_KEEP_LIMITS = {
