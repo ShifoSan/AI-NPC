@@ -1,4 +1,23 @@
-import { EquipmentSlot, ItemStack } from "@minecraft/server";
+import { EquipmentSlot, ItemStack, system } from "@minecraft/server";
+
+const WARN_THROTTLE_TICKS = 100;
+const lastWarnTick = new Map();
+
+export function clampSpeed(speed = 1.0) {
+  if (typeof speed !== "number" || !Number.isFinite(speed)) return 1.0;
+  return Math.max(0.05, Math.min(1.0, speed));
+}
+
+function warnThrottled(key, err) {
+  try {
+    const tick = typeof system?.currentTick === "number" ? system.currentTick : 0;
+    const prev = lastWarnTick.get(key);
+    if (prev !== undefined && tick >= prev && tick - prev < WARN_THROTTLE_TICKS) return;
+    lastWarnTick.set(key, tick);
+    const msg = err?.message ?? String(err);
+    console.warn(`[AI-NPC][primitives:${key}] ${msg}`);
+  } catch {}
+}
 
 export function distSq(a, b) {
   const dx = a.x - b.x;
@@ -33,30 +52,144 @@ function toSimPos(ctx, worldPos, isBlock = false) {
   return worldPos;
 }
 
-export function navigateTo(ctx, worldPos, speed = 1.0) {
+function isBlockSolid(block) {
+  if (!block) return false;
+  if (typeof block.isSolid === "boolean") return block.isSolid;
+  return !block.isAir && !block.isLiquid;
+}
+
+/**
+ * Checks 1 block ahead along the horizontal vector to worldPos at feet height.
+ * Jumps if that block is solid and the two blocks above it are non-solid.
+ */
+function tryStepUpLedge(ctx, worldPos) {
   try {
-    return ctx.bot.navigateToLocation(toSimPos(ctx, worldPos, false), speed);
-  } catch {
+    const bot = ctx?.bot;
+    if (!bot || !worldPos || bot.isOnGround === false) return false;
+    const botPos = bot.location;
+    const dimension = ctx.dimension ?? bot.dimension;
+    if (!botPos || !dimension) return false;
+
+    const dx = worldPos.x - botPos.x;
+    const dz = worldPos.z - botPos.z;
+    const horizDist = Math.hypot(dx, dz);
+    if (horizDist < 0.05) return false;
+
+    const checkX = Math.floor(botPos.x + dx / horizDist);
+    const checkY = Math.floor(botPos.y);
+    const checkZ = Math.floor(botPos.z + dz / horizDist);
+
+    const ahead = getBlockSafe(dimension, { x: checkX, y: checkY, z: checkZ });
+    if (!isBlockSolid(ahead)) return false;
+
+    const above1 = getBlockSafe(dimension, { x: checkX, y: checkY + 1, z: checkZ });
+    const above2 = getBlockSafe(dimension, { x: checkX, y: checkY + 2, z: checkZ });
+    if (above1 && above2 && !isBlockSolid(above1) && !isBlockSolid(above2)) {
+      bot.jump();
+      return true;
+    }
+    return false;
+  } catch (err) {
+    warnThrottled("ledgeJump", err);
+    return false;
+  }
+}
+
+function isNavResultUsable(nav) {
+  if (!nav) return false;
+  if (nav.isFullPath === false && (!Array.isArray(nav.path) || nav.path.length === 0)) {
+    return false;
+  }
+  return true;
+}
+
+export function steerToward(ctx, worldPos, speed = 1.0) {
+  if (!ctx?.bot || !worldPos) return;
+  const clamped = clampSpeed(speed);
+  lookAtPos(ctx, worldPos);
+  try {
+    ctx.bot.moveRelative(0, 1, clamped);
+  } catch (err) {
+    warnThrottled("steerToward", err);
+  }
+  tryStepUpLedge(ctx, worldPos);
+}
+
+export function moveDirectTo(ctx, worldPos, speed = 1.0) {
+  if (!ctx?.bot || !worldPos) return;
+  const clamped = clampSpeed(speed);
+  try {
+    ctx.bot.moveToLocation(toSimPos(ctx, worldPos, false), {
+      speed: clamped,
+      faceTarget: true
+    });
+    tryStepUpLedge(ctx, worldPos);
+  } catch (err) {
+    warnThrottled("moveDirectTo", err);
+    steerToward(ctx, worldPos, clamped);
+  }
+}
+
+export function navigateTo(ctx, worldPos, speed = 1.0) {
+  if (!ctx?.bot || !worldPos) return null;
+  const clamped = clampSpeed(speed);
+
+  if (ctx.bot.isOnGround === false) {
+    moveDirectTo(ctx, worldPos, clamped);
+    return null;
+  }
+
+  try {
+    const nav = ctx.bot.navigateToLocation(toSimPos(ctx, worldPos, false), clamped);
+    if (!isNavResultUsable(nav)) {
+      moveDirectTo(ctx, worldPos, clamped);
+      return null;
+    }
+    return nav;
+  } catch (err) {
+    warnThrottled("navigateTo", err);
+    moveDirectTo(ctx, worldPos, clamped);
     return null;
   }
 }
 
-export function moveDirectTo(ctx, worldPos, speed = 1.0) {
+export function navigateToEntity(ctx, entity, speed = 1.0) {
+  if (!ctx?.bot || !isEntityValid(entity)) return null;
+  const clamped = clampSpeed(speed);
+
+  let entityPos = null;
   try {
-    ctx.bot.moveToLocation(toSimPos(ctx, worldPos, false), speed);
-  } catch {}
+    entityPos = entity.location ?? null;
+  } catch {
+    return null;
+  }
+
+  if (ctx.bot.isOnGround !== false) {
+    try {
+      const nav = ctx.bot.navigateToEntity(entity, clamped);
+      if (isNavResultUsable(nav)) return nav;
+    } catch (err) {
+      warnThrottled("navigateToEntity", err);
+    }
+  }
+
+  return entityPos ? navigateTo(ctx, entityPos, clamped) : null;
 }
 
 export function stopMoving(ctx) {
   try {
     ctx.bot.stopMoving();
-  } catch {}
+  } catch (err) {
+    warnThrottled("stopMoving", err);
+  }
 }
 
 export function lookAtPos(ctx, worldPos) {
   try {
     ctx.bot.lookAtLocation(toSimPos(ctx, worldPos, false));
-  } catch {}
+  } catch (err) {
+    warnThrottled("lookAtPos", err);
+  }
 }
 
 export function isEntityValid(entity) {
@@ -73,13 +206,16 @@ export function isEntityValid(entity) {
 export function lookAtEntity(ctx, entity) {
   try {
     if (isEntityValid(entity)) ctx.bot.lookAtEntity(entity);
-  } catch {}
+  } catch (err) {
+    warnThrottled("lookAtEntity", err);
+  }
 }
 
 export function breakBlockAt(ctx, worldBlockPos) {
   try {
     return ctx.bot.breakBlock(toSimPos(ctx, worldBlockPos, true));
-  } catch {
+  } catch (err) {
+    warnThrottled("breakBlockAt", err);
     return false;
   }
 }
@@ -87,13 +223,16 @@ export function breakBlockAt(ctx, worldBlockPos) {
 export function stopBreaking(ctx) {
   try {
     ctx.bot.stopBreakingBlock();
-  } catch {}
+  } catch (err) {
+    warnThrottled("stopBreaking", err);
+  }
 }
 
 export function interactBlockAt(ctx, worldBlockPos) {
   try {
     return ctx.bot.interactWithBlock(toSimPos(ctx, worldBlockPos, true));
-  } catch {
+  } catch (err) {
+    warnThrottled("interactBlockAt", err);
     return false;
   }
 }
