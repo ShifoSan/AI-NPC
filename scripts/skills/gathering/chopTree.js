@@ -24,6 +24,7 @@ const SWEEP_RADIUS = 8;
 const SWEEP_MAX_TICKS = 100;
 const NAV_REFRESH_TICKS = 18;
 const STALL_CHECK_TICKS = 25;
+const MOVE_SPEED = 1.0;
 
 const LOG_IDS = new Set([
   "minecraft:oak_log",
@@ -72,6 +73,13 @@ const NEIGHBORS_6 = Object.freeze([
   { dx: 0, dy: 0, dz: -1 }
 ]);
 
+const CARDINAL_4 = Object.freeze([
+  { dx: 1, dz: 0 },
+  { dx: -1, dz: 0 },
+  { dx: 0, dz: 1 },
+  { dx: 0, dz: -1 }
+]);
+
 function posKey(p) {
   return `${p.x},${p.y},${p.z}`;
 }
@@ -91,6 +99,26 @@ function isLogBlock(block) {
   return Boolean(block && LOG_IDS.has(block.typeId));
 }
 
+function isSolidBlock(block) {
+  if (!block) return false;
+  if (typeof block.isSolid === "boolean") return block.isSolid;
+  return !block.isAir && !block.isLiquid;
+}
+
+function isStandableAir(block) {
+  if (!block) return false;
+  if (HAZARD_IDS.has(block.typeId) || block.isLiquid) return false;
+  return !isSolidBlock(block);
+}
+
+function isNavEmpty(nav) {
+  if (!nav) return true;
+  if (nav.isFullPath === false && (!Array.isArray(nav.path) || nav.path.length === 0)) {
+    return true;
+  }
+  return false;
+}
+
 function getArgs(ctx, args) {
   return args ?? ctx?.args ?? {};
 }
@@ -101,6 +129,43 @@ function getEyePos(botPos) {
 
 function blockCenter(p) {
   return { x: p.x + 0.5, y: p.y + 0.5, z: p.z + 0.5 };
+}
+
+function findAdjacentStandablePos(ctx, base, botPos) {
+  const ordered = CARDINAL_4.map((off) => ({
+    x: base.x + off.dx,
+    z: base.z + off.dz
+  })).sort(
+    (a, b) =>
+      Math.hypot(botPos.x - (a.x + 0.5), botPos.z - (a.z + 0.5)) -
+      Math.hypot(botPos.x - (b.x + 0.5), botPos.z - (b.z + 0.5))
+  );
+
+  let checks = 0;
+  for (const dy of [0, -1, 1]) {
+    const ny = base.y + dy;
+    for (const col of ordered) {
+      if (checks + 3 > MAX_BLOCK_CHECKS) break;
+
+      const feet = getBlockSafe(ctx.dimension, { x: col.x, y: ny, z: col.z });
+      checks++;
+      if (!isStandableAir(feet)) continue;
+
+      const ground = getBlockSafe(ctx.dimension, { x: col.x, y: ny - 1, z: col.z });
+      checks++;
+      if (!isSolidBlock(ground) || HAZARD_IDS.has(ground?.typeId)) continue;
+
+      const head = getBlockSafe(ctx.dimension, { x: col.x, y: ny + 1, z: col.z });
+      checks++;
+      if (!isStandableAir(head)) continue;
+
+      ctx.budget?.consumeScan?.(checks);
+      return { x: col.x + 0.5, y: ny, z: col.z + 0.5 };
+    }
+  }
+
+  if (checks > 0) ctx.budget?.consumeScan?.(checks);
+  return null;
 }
 
 function stepLogScan(ctx, state) {
@@ -283,6 +348,7 @@ export default defineSkill({
     state.tracedLogs = [];
     state.trunkLogs = [];
     state.trunkBase = null;
+    state.approachPos = null;
 
     state.breakingPos = null;
     state.breakStartTick = 0;
@@ -357,6 +423,7 @@ export default defineSkill({
       }
 
       state.phase = "approach";
+      state.approachPos = null;
       state.lastNavTick = -999;
       state.lastProgressTick = ctx.tick;
       state.lastProgressPos = { ...botPos };
@@ -379,9 +446,21 @@ export default defineSkill({
       }
 
       if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
-        const nav = navigateTo(ctx, { x: base.x + 0.5, y: base.y, z: base.z + 0.5 }, 1.0);
-        if (!nav && horizDist <= 5) {
-          moveDirectTo(ctx, { x: base.x + 0.5, y: base.y, z: base.z + 0.5 }, 1.0);
+        if (!state.approachPos) {
+          if (ctx.budget?.canScan && !ctx.budget.canScan()) {
+            return SkillResult.running();
+          }
+          state.approachPos =
+            findAdjacentStandablePos(ctx, base, botPos) ?? {
+              x: base.x + 0.5,
+              y: base.y,
+              z: base.z + 0.5
+            };
+        }
+
+        const nav = navigateTo(ctx, state.approachPos, MOVE_SPEED);
+        if (isNavEmpty(nav)) {
+          moveDirectTo(ctx, state.approachPos, MOVE_SPEED);
         }
         state.lastNavTick = ctx.tick;
       }
@@ -396,6 +475,7 @@ export default defineSkill({
             stopMoving(ctx);
             for (const p of state.trunkLogs) state.failedKeys.add(posKey(p));
             state.trunkLogs = [];
+            state.approachPos = null;
             state.phase = "scan";
             return SkillResult.running();
           }
@@ -450,15 +530,15 @@ export default defineSkill({
           state.trunkLogs.shift();
           return SkillResult.running();
         }
-        moveDirectTo(ctx, { x: center.x, y: botPos.y, z: center.z }, 1.0);
+        moveDirectTo(ctx, { x: center.x, y: botPos.y, z: center.z }, MOVE_SPEED);
         return SkillResult.running();
       }
 
       stopMoving(ctx);
-      equipBestTool(ctx.bot, "axe");
       lookAtPos(ctx, center);
 
       if (!state.breakingPos || posKey(state.breakingPos) !== posKey(targetLog)) {
+        equipBestTool(ctx.bot, "axe");
         state.breakingPos = targetLog;
         state.breakStartTick = ctx.tick;
         breakBlockAt(ctx, targetLog);
@@ -508,16 +588,16 @@ export default defineSkill({
 
       const d = dist(botPos, dropPos);
       if (d <= 1.25) {
-        moveDirectTo(ctx, dropPos, 1.0);
+        moveDirectTo(ctx, dropPos, MOVE_SPEED);
         state.sweepStandTicks++;
         if (state.sweepStandTicks >= 20) {
           state.skippedDrops.add(state.sweepDrop.id);
           state.sweepDrop = null;
         }
       } else if (ctx.tick - state.lastNavTick >= 12) {
-        const nav = navigateTo(ctx, dropPos, 1.1);
-        if (!nav && d <= 4) {
-          moveDirectTo(ctx, dropPos, 1.1);
+        const nav = navigateTo(ctx, dropPos, MOVE_SPEED);
+        if (isNavEmpty(nav)) {
+          moveDirectTo(ctx, dropPos, MOVE_SPEED);
         }
         state.lastNavTick = ctx.tick;
       }

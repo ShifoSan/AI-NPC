@@ -16,6 +16,7 @@ const COOLDOWN_TICKS = 50;
 const MAX_SAMPLE_GAP_TICKS = 15;
 const STRAFE_DURATION_TICKS = 14;
 const BREAK_TIMEOUT_TICKS = 35;
+const STRAFE_SPEED = 1.0;
 
 const STATIONARY_SKILLS = new Set([
   "idle",
@@ -26,6 +27,16 @@ const STATIONARY_SKILLS = new Set([
   "autoEat",
   "autoEquip",
   "unstuckRecovery"
+]);
+
+const STATIONARY_MODES = new Set(["idle", "hold"]);
+
+const STATIONARY_PHASES = new Set([
+  "scan",
+  "trace",
+  "smelt",
+  "craft",
+  "sleeping"
 ]);
 
 const DIRT_BLOCKS = new Set([
@@ -68,6 +79,12 @@ function getTracker(botKey) {
 }
 
 function isOtherSkillMoving(ctx, tracker) {
+  const st = ctx.skillState;
+  if (st) {
+    if (STATIONARY_MODES.has(st.mode)) return false;
+    if (STATIONARY_PHASES.has(st.phase)) return false;
+  }
+
   if (typeof ctx.isMoving === "boolean") return ctx.isMoving;
 
   if (ctx.activeSkill) {
@@ -84,7 +101,6 @@ function isOtherSkillMoving(ctx, tracker) {
     if (vel && Math.hypot(vel.x, vel.z) > 0.002) return true;
   } catch {}
 
-  const st = ctx.skillState;
   if (st && (st.targetPos || st.destination || st.goal || st.moving || st.navTarget)) {
     return true;
   }
@@ -231,7 +247,7 @@ export default defineSkill({
       try {
         ctx.bot.jump();
       } catch {}
-      moveDirectTo(ctx, state.strafeTarget, 1.0);
+      moveDirectTo(ctx, state.strafeTarget, STRAFE_SPEED);
     }
   },
 
@@ -260,7 +276,7 @@ export default defineSkill({
         try {
           ctx.bot.jump();
         } catch {}
-        moveDirectTo(ctx, state.strafeTarget, 1.0);
+        moveDirectTo(ctx, state.strafeTarget, STRAFE_SPEED);
         return SkillResult.running();
       }
 
@@ -274,7 +290,7 @@ export default defineSkill({
     }
 
     if (state.strafeTarget) {
-      moveDirectTo(ctx, state.strafeTarget, 1.0);
+      moveDirectTo(ctx, state.strafeTarget, STRAFE_SPEED);
     }
 
     if (dist(ctx.bot.location, state.startPos) >= STUCK_DIST_THRESHOLD) {

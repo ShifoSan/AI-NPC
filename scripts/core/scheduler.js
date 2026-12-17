@@ -543,6 +543,9 @@ export class SkillRunner {
         activeSkill: null,
         activeArgs: {},
         activeSource: null,
+        suspendedSkill: null,
+        suspendedArgs: {},
+        suspendedSource: null,
         sensorsInitialized: false,
         lastDecisionTick: -9999,
         decisionPending: false,
@@ -555,6 +558,12 @@ export class SkillRunner {
       this.budgetManager.register(npcId);
     }
     return state;
+  }
+
+  _clearSuspended(state) {
+    state.suspendedSkill = null;
+    state.suspendedArgs = {};
+    state.suspendedSource = null;
   }
 
   registerNpc(ctx) {
@@ -609,6 +618,10 @@ export class SkillRunner {
 
   getActiveSkill(npcId) {
     return this._npcStates.get(npcId)?.activeSkill ?? null;
+  }
+
+  getSuspendedSkill(npcId) {
+    return this._npcStates.get(npcId)?.suspendedSkill ?? null;
   }
 
   isIdle(npcId) {
@@ -689,6 +702,10 @@ export class SkillRunner {
       }
     }
 
+    if (!skill.isReflex) {
+      this._clearSuspended(state);
+    }
+
     const ok = this._activateSkill(
       ctx,
       state,
@@ -703,6 +720,7 @@ export class SkillRunner {
     if (!ctx?.id) return;
     const state = this._npcStates.get(ctx.id);
     if (!state) return;
+    this._clearSuspended(state);
     this._stopActive(ctx, state);
   }
 
@@ -756,6 +774,11 @@ export class SkillRunner {
       }
 
       if (shouldRun) {
+        if (reflex.isReflex && active && !active.isReflex) {
+          state.suspendedSkill = active;
+          state.suspendedArgs = state.activeArgs ?? {};
+          state.suspendedSource = state.activeSource ?? null;
+        }
         return this._activateSkill(ctx, state, reflex, {}, "reflex");
       }
     }
@@ -910,7 +933,28 @@ export class SkillRunner {
         } catch {}
       }
 
-      // If onSkillFinished did not start a follow-up skill, check autopilot / escalate
+      // Auto-resume suspended non-reflex skill when a preempting reflex finishes
+      if (!state.activeSkill && finishedResult.isReflex && state.suspendedSkill) {
+        const suspended = state.suspendedSkill;
+        const suspendedArgs = state.suspendedArgs ?? {};
+        const suspendedSource = state.suspendedSource ?? "resumed";
+        this._clearSuspended(state);
+
+        let canResume = false;
+        try {
+          ctx.args = suspendedArgs;
+          canResume = Boolean(suspended.canRun?.(ctx, suspendedArgs));
+        } catch {
+          canResume = false;
+        }
+        ctx.args = {};
+
+        if (canResume) {
+          this._activateSkill(ctx, state, suspended, suspendedArgs, suspendedSource);
+        }
+      }
+
+      // If onSkillFinished / resume did not start a follow-up skill, check autopilot / escalate
       if (!state.activeSkill) {
         const reason = finishedResult.isReflex
           ? "reflex_finished"
