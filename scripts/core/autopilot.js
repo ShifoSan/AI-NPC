@@ -161,10 +161,10 @@ export function countFoodItems(counts) {
 }
 
 /**
- * Picks the next virtualCraft recipe item (or prerequisite planks/stick)
+ * Picks the next virtualCraft recipe item (or prerequisite planks/stick/crafting_table)
  * needed to craft a missing pickaxe, axe, or sword using best available tier.
  */
-export function findMissingToolCraft(counts) {
+export function findMissingToolCraft(counts, memory = null) {
   if (!counts || typeof counts !== "object") return null;
 
   const iron = counts["minecraft:iron_ingot"] ?? 0;
@@ -173,12 +173,30 @@ export function findMissingToolCraft(counts) {
   const logs = countGroup(counts, LOG_IDS);
   const sticks = counts["minecraft:stick"] ?? 0;
   const potentialPlanks = planks + logs * 4;
+  const hasTableAccess =
+    isValidPos(memory?.tablePos) || (counts["minecraft:crafting_table"] ?? 0) > 0;
 
   for (const { suffix, headReq, sticksReq } of ESSENTIAL_TOOLS) {
     if (hasToolWithSuffix(counts, suffix)) continue;
 
     const extraSticks = Math.max(0, sticksReq - sticks);
     const planksForSticks = extraSticks > 0 ? Math.ceil(extraSticks / 4) * 2 : 0;
+
+    if (!hasTableAccess) {
+      const tablePlanks = 4;
+      const canCraftIron =
+        iron >= headReq && potentialPlanks >= tablePlanks + planksForSticks;
+      const canCraftStone =
+        cobble >= headReq && potentialPlanks >= tablePlanks + planksForSticks;
+      const canCraftWood =
+        potentialPlanks >= tablePlanks + headReq + planksForSticks;
+
+      if (canCraftIron || canCraftStone || canCraftWood) {
+        if (planks >= 4) return "crafting_table";
+        if (logs >= 1) return "planks";
+      }
+      continue;
+    }
 
     // Best tier first: iron -> stone -> wooden
     if (iron >= headReq && potentialPlanks >= planksForSticks) {
@@ -226,17 +244,22 @@ export function evaluateAutopilot(ctx, options = {}) {
 
   const { counts, emptySlots } = readInventory(ctx);
 
-  // 1. Pockets nearly full + chestPos known -> chestInteract("deposit")
-  if (
-    !isBlocked("chestInteract") &&
-    emptySlots <= nearlyFullSlots &&
-    isValidPos(ctx.memory?.chestPos)
-  ) {
-    return {
-      skillId: "chestInteract",
-      args: { mode: "deposit" },
-      reason: "pockets_nearly_full"
-    };
+  // 1. Pockets nearly full -> deposit to known chest, else drop clutter
+  if (emptySlots <= nearlyFullSlots) {
+    if (!isBlocked("chestInteract") && isValidPos(ctx.memory?.chestPos)) {
+      return {
+        skillId: "chestInteract",
+        args: { mode: "deposit" },
+        reason: "pockets_nearly_full"
+      };
+    }
+    if (!isBlocked("trashCleanup")) {
+      return {
+        skillId: "trashCleanup",
+        args: {},
+        reason: "pockets_nearly_full_cleanup"
+      };
+    }
   }
 
   // 2. Nighttime + near bedPos -> sleepInBed
@@ -257,7 +280,7 @@ export function evaluateAutopilot(ctx, options = {}) {
 
   // 3. Missing pickaxe/axe/sword + materials in inventory -> virtualCraft
   if (!isBlocked("virtualCraft")) {
-    const craftItem = findMissingToolCraft(counts);
+    const craftItem = findMissingToolCraft(counts, ctx.memory);
     if (craftItem) {
       return {
         skillId: "virtualCraft",
@@ -267,8 +290,13 @@ export function evaluateAutopilot(ctx, options = {}) {
     }
   }
 
-  // 4. Low food count + idle -> huntAnimal
-  if (!isBlocked("huntAnimal") && isIdle && countFoodItems(counts) < lowFoodThreshold) {
+  // 4. Low food count + idle + daytime -> huntAnimal
+  if (
+    !isBlocked("huntAnimal") &&
+    isIdle &&
+    !isNightTime(options.timeOfDay) &&
+    countFoodItems(counts) < lowFoodThreshold
+  ) {
     return {
       skillId: "huntAnimal",
       args: { count: AUTOPILOT_DEFAULTS.HUNT_COUNT },
