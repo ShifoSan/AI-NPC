@@ -87,24 +87,21 @@ function isBlockSolid(block) {
 }
 
 function isPassableDry(block) {
-  if (!block) return false;
-  return !isBlockSolid(block) && !block.isLiquid && !HAZARD_BLOCK_IDS.has(block.typeId);
+  return Boolean(
+    block &&
+    !isBlockSolid(block) &&
+    !block.isLiquid &&
+    !HAZARD_BLOCK_IDS.has(block.typeId)
+  );
 }
 
 function isSafeSolidGround(block) {
-  if (!block) return false;
-  return isBlockSolid(block) && !block.isLiquid && !HAZARD_BLOCK_IDS.has(block.typeId);
-}
-
-function markMoving(ctx, moving) {
-  if (!ctx) return;
-  ctx.isMoving = Boolean(moving);
-  if (moving === true) {
-    ctx.lastMoveCmdTick =
-      typeof ctx.tick === "number"
-        ? ctx.tick
-        : (typeof system?.currentTick === "number" ? system.currentTick : 0);
-  }
+  return Boolean(
+    block &&
+    isBlockSolid(block) &&
+    !block.isLiquid &&
+    !HAZARD_BLOCK_IDS.has(block.typeId)
+  );
 }
 
 /**
@@ -155,6 +152,17 @@ function isNavResultUsable(nav) {
   return !isNavEmpty(nav);
 }
 
+function markMoving(ctx, moving) {
+  if (!ctx) return;
+  ctx.isMoving = Boolean(moving);
+  if (moving === true) {
+    ctx.lastMoveCmdTick =
+      typeof ctx.tick === "number"
+        ? ctx.tick
+        : (typeof system?.currentTick === "number" ? system.currentTick : 0);
+  }
+}
+
 export function steerToward(ctx, worldPos, speed = 1.0) {
   if (!ctx?.bot || !worldPos) return;
   const clamped = clampSpeed(speed);
@@ -198,7 +206,7 @@ export function navigateTo(ctx, worldPos, speed = 1.0, options = {}) {
 
   try {
     const nav = ctx.bot.navigateToLocation(toSimPos(ctx, worldPos, false), clamped);
-    if (!isNavResultUsable(nav)) {
+    if (isNavEmpty(nav)) {
       if (fallbackDirect) {
         moveDirectTo(ctx, worldPos, clamped);
       }
@@ -243,7 +251,7 @@ export function navigateToEntity(ctx, entity, speed = 1.0, options = {}) {
 
 export function stopMoving(ctx) {
   try {
-    ctx?.bot?.stopMoving?.();
+    ctx?.bot?.stopMoving();
   } catch (err) {
     warnThrottled("stopMoving", err);
   } finally {
@@ -333,20 +341,17 @@ export function findAdjacentStandablePos(ctx, worldBlockPos, maxChecks = 24) {
     return null;
   }
 
-  let botPos = null;
   let dimension = null;
+  let botPos = null;
   try {
-    botPos = ctx.bot.location ?? null;
     dimension = ctx.dimension ?? ctx.bot.dimension ?? null;
+    botPos = ctx.bot.location ?? null;
   } catch {
     return null;
   }
-  if (!botPos || !dimension) return null;
+  if (!dimension || !botPos) return null;
 
-  const limit = Math.max(
-    3,
-    Math.min(24, Math.floor(Number.isFinite(maxChecks) ? maxChecks : 24))
-  );
+  const limit = Math.max(3, Math.min(24, Math.floor(Number.isFinite(maxChecks) ? maxChecks : 24)));
   const base = floorPos(worldBlockPos);
   const cols = [
     { x: base.x + 1, z: base.z },
@@ -360,12 +365,10 @@ export function findAdjacentStandablePos(ctx, worldBlockPos, maxChecks = 24) {
   });
 
   let checks = 0;
-  let found = null;
-
-  outer: for (const dy of [0, 1, -1]) {
+  for (const dy of [0, 1, -1]) {
     const ny = base.y + dy;
     for (const col of cols) {
-      if (checks + 3 > limit) break outer;
+      if (checks + 3 > limit) break;
 
       const feet = getBlockSafe(dimension, { x: col.x, y: ny, z: col.z });
       checks++;
@@ -379,21 +382,22 @@ export function findAdjacentStandablePos(ctx, worldBlockPos, maxChecks = 24) {
       checks++;
       if (!isPassableDry(head)) continue;
 
-      found = { x: col.x + 0.5, y: ny, z: col.z + 0.5 };
-      break outer;
+      if (checks > 0) ctx.budget?.consumeScan?.(checks);
+      return { x: col.x + 0.5, y: ny, z: col.z + 0.5 };
     }
+    if (checks + 3 > limit) break;
   }
 
   if (checks > 0) ctx.budget?.consumeScan?.(checks);
-  return found;
+  return null;
 }
 
 export function findSurfaceY(dimension, x, approxY, z, maxDelta = 4) {
   if (
     !dimension ||
-    !Number.isFinite(x) ||
-    !Number.isFinite(approxY) ||
-    !Number.isFinite(z)
+    typeof x !== "number" || !Number.isFinite(x) ||
+    typeof approxY !== "number" || !Number.isFinite(approxY) ||
+    typeof z !== "number" || !Number.isFinite(z)
   ) {
     return { y: null, checks: 0 };
   }
@@ -401,30 +405,33 @@ export function findSurfaceY(dimension, x, approxY, z, maxDelta = 4) {
   const bx = Math.floor(x);
   const baseY = Math.floor(approxY);
   const bz = Math.floor(z);
-  const delta = Math.max(
-    0,
-    Math.min(8, Math.floor(Number.isFinite(maxDelta) ? maxDelta : 4))
-  );
+  const delta = Math.max(0, Math.min(8, Math.floor(Number.isFinite(maxDelta) ? maxDelta : 4)));
 
   const offsets = [0];
   for (let d = 1; d <= delta; d++) {
     offsets.push(d, -d);
   }
 
+  const blockCache = new Map();
   let checks = 0;
+  const readAtY = (y) => {
+    if (blockCache.has(y)) return blockCache.get(y);
+    const block = getBlockSafe(dimension, { x: bx, y, z: bz });
+    checks++;
+    blockCache.set(y, block);
+    return block;
+  };
+
   for (const dy of offsets) {
     const y = baseY + dy;
 
-    const ground = getBlockSafe(dimension, { x: bx, y: y - 1, z: bz });
-    checks++;
+    const ground = readAtY(y - 1);
     if (!isSafeSolidGround(ground)) continue;
 
-    const feet = getBlockSafe(dimension, { x: bx, y, z: bz });
-    checks++;
+    const feet = readAtY(y);
     if (!isPassableDry(feet)) continue;
 
-    const head = getBlockSafe(dimension, { x: bx, y: y + 1, z: bz });
-    checks++;
+    const head = readAtY(y + 1);
     if (!isPassableDry(head)) continue;
 
     return { y, checks };
@@ -438,35 +445,24 @@ export function hasLineOfSight(ctx, targetPosOrEntity, maxChecks = 8) {
     return false;
   }
 
-  let botPos = null;
   let dimension = null;
+  let botPos = null;
   try {
-    botPos = ctx.bot.location ?? null;
     dimension = ctx.dimension ?? ctx.bot.dimension ?? null;
+    botPos = ctx.bot.location ?? null;
   } catch {
     return false;
   }
-  if (
-    !botPos ||
-    !dimension ||
-    !Number.isFinite(botPos.x) ||
-    !Number.isFinite(botPos.y) ||
-    !Number.isFinite(botPos.z)
-  ) {
-    return false;
-  }
+  if (!dimension || !botPos) return false;
 
+  const start = { x: botPos.x, y: botPos.y + 1.62, z: botPos.z };
   let end = null;
-  if ("location" in targetPosOrEntity || "isValid" in targetPosOrEntity) {
+
+  if ("location" in targetPosOrEntity) {
     if (!isEntityValid(targetPosOrEntity)) return false;
     try {
       const loc = targetPosOrEntity.location;
-      if (
-        !loc ||
-        !Number.isFinite(loc.x) ||
-        !Number.isFinite(loc.y) ||
-        !Number.isFinite(loc.z)
-      ) {
+      if (!loc || !Number.isFinite(loc.x) || !Number.isFinite(loc.y) || !Number.isFinite(loc.z)) {
         return false;
       }
       end = { x: loc.x, y: loc.y + 0.9, z: loc.z };
@@ -478,25 +474,24 @@ export function hasLineOfSight(ctx, targetPosOrEntity, maxChecks = 8) {
     Number.isFinite(targetPosOrEntity.y) &&
     Number.isFinite(targetPosOrEntity.z)
   ) {
-    end = { x: targetPosOrEntity.x, y: targetPosOrEntity.y, z: targetPosOrEntity.z };
+    end = {
+      x: targetPosOrEntity.x,
+      y: targetPosOrEntity.y,
+      z: targetPosOrEntity.z
+    };
   } else {
     return false;
   }
 
-  const start = { x: botPos.x, y: botPos.y + 1.62, z: botPos.z };
   const d = dist(start, end);
   if (d < 0.8) return true;
 
-  const budget = Math.max(
-    1,
-    Math.min(24, Math.floor(Number.isFinite(maxChecks) ? maxChecks : 8))
-  );
+  const budget = Math.max(1, Math.min(24, Math.floor(Number.isFinite(maxChecks) ? maxChecks : 8)));
   const steps = Math.min(budget, Math.max(1, Math.ceil(d * 2)));
 
-  const startBlock = floorPos(start);
-  const endBlock = floorPos(end);
-  const startKey = `${startBlock.x},${startBlock.y},${startBlock.z}`;
-  const endKey = `${endBlock.x},${endBlock.y},${endBlock.z}`;
+  const blockKey = (p) => `${p.x},${p.y},${p.z}`;
+  const startKey = blockKey(floorPos(start));
+  const endKey = blockKey(floorPos(end));
   let lastKey = "";
   let checks = 0;
 
@@ -507,7 +502,7 @@ export function hasLineOfSight(ctx, targetPosOrEntity, maxChecks = 8) {
       y: start.y + (end.y - start.y) * t,
       z: start.z + (end.z - start.z) * t
     });
-    const key = `${p.x},${p.y},${p.z}`;
+    const key = blockKey(p);
     if (key === startKey || key === endKey || key === lastKey) continue;
     lastKey = key;
 
@@ -524,8 +519,9 @@ export function hasLineOfSight(ctx, targetPosOrEntity, maxChecks = 8) {
 }
 
 export function getContainer(bot) {
+  if (!bot) return null;
   try {
-    return bot?.getComponent?.("minecraft:inventory")?.container ?? null;
+    return bot.getComponent?.("minecraft:inventory")?.container ?? null;
   } catch {
     return null;
   }
@@ -658,15 +654,15 @@ export function dropItemExact(ctx, typeId, count, options = {}) {
   const targetCount = Math.floor(Number(count));
   if (!Number.isFinite(targetCount) || targetCount <= 0) return 0;
 
-  let botPos = null;
   let dimension = null;
+  let botPos = null;
   try {
-    botPos = ctx.bot.location ?? null;
     dimension = ctx.dimension ?? ctx.bot.dimension ?? null;
+    botPos = ctx.bot.location ?? null;
   } catch {
     return 0;
   }
-  if (!botPos || !dimension) return 0;
+  if (!dimension || !botPos) return 0;
 
   const container = getContainer(ctx.bot);
   if (!container) return 0;
@@ -698,23 +694,24 @@ export function dropItemExact(ctx, typeId, count, options = {}) {
     ? Math.max(0.5, Math.min(4.0, options.throwDist))
     : 2.0;
 
-  const probeDists = [throwDist, Math.max(0.8, throwDist * 0.6), 0.8];
+  const candidates = [throwDist, Math.max(0.8, throwDist * 0.6), 0.8];
   let spawnPos = {
     x: botPos.x + dx * 0.8,
     y: botPos.y + 0.6,
     z: botPos.z + dz * 0.8
   };
+
   let probeChecks = 0;
-  for (const pd of probeDists) {
-    const cand = {
-      x: botPos.x + dx * pd,
+  for (const d of candidates) {
+    const pos = {
+      x: botPos.x + dx * d,
       y: botPos.y + 0.6,
-      z: botPos.z + dz * pd
+      z: botPos.z + dz * d
     };
-    const blk = getBlockSafe(dimension, cand);
+    const block = getBlockSafe(dimension, pos);
     probeChecks++;
-    if (blk && !isBlockSolid(blk)) {
-      spawnPos = cand;
+    if (block && !isBlockSolid(block)) {
+      spawnPos = pos;
       break;
     }
   }
@@ -722,7 +719,6 @@ export function dropItemExact(ctx, typeId, count, options = {}) {
 
   let remaining = targetCount;
   let dropped = 0;
-
   for (let i = 0; i < container.size && remaining > 0; i++) {
     const item = container.getItem(i);
     if (!item || item.typeId !== typeId) continue;
@@ -730,7 +726,6 @@ export function dropItemExact(ctx, typeId, count, options = {}) {
     const take = Math.min(item.amount, remaining);
     if (take <= 0) continue;
 
-    let spawned = false;
     try {
       const stack =
         typeof item.clone === "function"
@@ -738,26 +733,20 @@ export function dropItemExact(ctx, typeId, count, options = {}) {
           : new ItemStack(item.typeId, take);
       stack.amount = take;
       dimension.spawnItem(stack, spawnPos);
-      spawned = true;
     } catch (err) {
       warnThrottled("dropItemExact", err);
+      continue;
     }
 
-    if (!spawned) break;
-
-    try {
-      if (item.amount <= take) {
-        container.setItem(i, undefined);
-      } else {
-        item.amount -= take;
-        container.setItem(i, item);
-      }
-      dropped += take;
-      remaining -= take;
-    } catch (err) {
-      warnThrottled("dropItemExact", err);
-      break;
+    if (item.amount <= take) {
+      container.setItem(i, undefined);
+    } else {
+      item.amount -= take;
+      container.setItem(i, item);
     }
+
+    dropped += take;
+    remaining -= take;
   }
 
   return dropped;

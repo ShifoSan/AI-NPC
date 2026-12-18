@@ -33,9 +33,13 @@ export const SkillResult = Object.freeze({
  *   test: GameTest | null,    // used by primitives for relative coord translation
  *   dimension: Dimension,
  *   tick: number,             // system.currentTick
- *   isMoving: boolean,        // true while primitives are actively commanding movement
- *   lastMoveCmdTick: number,  // tick of the most recent movement command issued via primitives
- *   sensors: SensorSnapshot,  // refreshed every 10-20 ticks (includes sensors.hunger, sensors.maxHunger)
+ *   isMoving: boolean,        // set true by movement primitives, false by stopMoving
+ *   lastMoveCmdTick: number,  // tick of the latest movement command
+ *   sensors: {                // SensorSnapshot, refreshed every 10-20 ticks
+ *     hp, maxHp, hunger, maxHunger, isInWater, isOnFire, nearLava,
+ *     nearestHostile, nearestPlayer, nearbyDrops, inventoryCounts,
+ *     emptySlots, lastDamagedTick, lastAttacker, updatedTick
+ *   },
  *   memory: NpcMemory,        // homePos, bedPos, chestPos, ownerName, teamId, recentChat[]
  *   skillState: object,       // scratchpad reset on skill start()
  *   budget: { canScan(): boolean, consumeScan(cost?: number): void },
