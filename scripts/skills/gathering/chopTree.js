@@ -1,10 +1,13 @@
 import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js";
 import {
   breakBlockAt,
+  clampSpeed,
   dist,
   equipBestTool,
+  findAdjacentStandablePos,
   floorPos,
   getBlockSafe,
+  isEntityValid,
   lookAtPos,
   moveDirectTo,
   navigateTo,
@@ -21,6 +24,7 @@ const REACH_DIST = 4.6;
 const APPROACH_RANGE = 3.2;
 const MOVE_SPEED = 1.0;
 const BREAK_TIMEOUT_TICKS = 110;
+const CHOP_APPROACH_TIMEOUT_TICKS = 60;
 const SWEEP_RADIUS = 8;
 const SWEEP_MAX_TICKS = 100;
 const NAV_REFRESH_TICKS = 18;
@@ -64,62 +68,30 @@ const RING_OFFSETS = (() => {
   return list;
 })();
 
-const NEIGHBORS_6 = Object.freeze([
+// 6 cardinal + 8 diagonal-up offsets to trace straight and angled Acacia/Oak/Dark Oak trunks
+const TREE_NEIGHBORS = Object.freeze([
   { dx: 0, dy: -1, dz: 0 },
   { dx: 0, dy: 1, dz: 0 },
   { dx: 1, dy: 0, dz: 0 },
   { dx: -1, dy: 0, dz: 0 },
   { dx: 0, dy: 0, dz: 1 },
-  { dx: 0, dy: 0, dz: -1 }
-]);
-
-const CARDINALS_2D = Object.freeze([
-  { dx: 1, dz: 0 },
-  { dx: -1, dz: 0 },
-  { dx: 0, dz: 1 },
-  { dx: 0, dz: -1 }
+  { dx: 0, dy: 0, dz: -1 },
+  { dx: 1, dy: 1, dz: 0 },
+  { dx: -1, dy: 1, dz: 0 },
+  { dx: 0, dy: 1, dz: 1 },
+  { dx: 0, dy: 1, dz: -1 },
+  { dx: 1, dy: 1, dz: 1 },
+  { dx: -1, dy: 1, dz: 1 },
+  { dx: 1, dy: 1, dz: -1 },
+  { dx: -1, dy: 1, dz: -1 }
 ]);
 
 function posKey(p) {
   return `${p.x},${p.y},${p.z}`;
 }
 
-function clampSpeed(speed, fallback = MOVE_SPEED) {
-  const val = Number.isFinite(speed) ? speed : fallback;
-  return Math.min(1.0, Math.max(0.05, val));
-}
-
-function isNavEmpty(nav) {
-  if (!nav) return true;
-  if (Array.isArray(nav.path)) return nav.path.length === 0;
-  return nav.isFullPath === false;
-}
-
-function isEntityValid(entity) {
-  if (!entity) return false;
-  try {
-    if (typeof entity.isValid === "function") return entity.isValid();
-    if (typeof entity.isValid === "boolean") return entity.isValid;
-    return Boolean(entity.location);
-  } catch {
-    return false;
-  }
-}
-
 function isLogBlock(block) {
   return Boolean(block && LOG_IDS.has(block.typeId));
-}
-
-function isStandableAir(block) {
-  if (!block) return false;
-  if (block.isSolid || block.isLiquid || HAZARD_IDS.has(block.typeId)) return false;
-  return true;
-}
-
-function isSolidGround(block) {
-  if (!block) return false;
-  if (!block.isSolid || block.isLiquid || HAZARD_IDS.has(block.typeId)) return false;
-  return true;
 }
 
 function getArgs(ctx, args) {
@@ -134,48 +106,7 @@ function blockCenter(p) {
   return { x: p.x + 0.5, y: p.y + 0.5, z: p.z + 0.5 };
 }
 
-// Pick nearest cardinal standable air spot beside trunkBase (strictly <= 24 block checks)
-function findApproachPos(ctx, trunkBase, botPos) {
-  const ordered = CARDINALS_2D.map((off) => ({
-    x: trunkBase.x + off.dx,
-    z: trunkBase.z + off.dz
-  })).sort(
-    (a, b) =>
-      Math.hypot(botPos.x - (a.x + 0.5), botPos.z - (a.z + 0.5)) -
-      Math.hypot(botPos.x - (b.x + 0.5), botPos.z - (b.z + 0.5))
-  );
-
-  let checks = 0;
-  let picked = null;
-
-  for (const dy of [0, 1, -1]) {
-    if (picked) break;
-    const ny = trunkBase.y + dy;
-
-    for (const col of ordered) {
-      if (checks + 3 > MAX_BLOCK_CHECKS) break;
-
-      const feet = getBlockSafe(ctx.dimension, { x: col.x, y: ny, z: col.z });
-      checks++;
-      if (!isStandableAir(feet)) continue;
-
-      const ground = getBlockSafe(ctx.dimension, { x: col.x, y: ny - 1, z: col.z });
-      checks++;
-      if (!isSolidGround(ground)) continue;
-
-      const head = getBlockSafe(ctx.dimension, { x: col.x, y: ny + 1, z: col.z });
-      checks++;
-      if (!isStandableAir(head)) continue;
-
-      picked = { x: col.x + 0.5, y: ny, z: col.z + 0.5 };
-      break;
-    }
-  }
-
-  if (checks > 0) ctx.budget?.consumeScan?.(checks);
-  if (picked) return picked;
-
-  // Fallback outside the solid trunk block toward the bot
+function fallbackApproachPos(trunkBase, botPos) {
   const dx = botPos.x - (trunkBase.x + 0.5);
   const dz = botPos.z - (trunkBase.z + 0.5);
   const len = Math.hypot(dx, dz);
@@ -239,7 +170,7 @@ function stepTraceTrunk(ctx, state) {
     state.tracedLogs.length < MAX_TRUNK_LOGS
   ) {
     const curr = state.traceQueue.shift();
-    for (const n of NEIGHBORS_6) {
+    for (const n of TREE_NEIGHBORS) {
       if (checks >= MAX_BLOCK_CHECKS || state.tracedLogs.length >= MAX_TRUNK_LOGS) {
         // Put back if we ran out of per-tick budget mid-node
         state.traceQueue.unshift(curr);
@@ -248,8 +179,8 @@ function stepTraceTrunk(ctx, state) {
 
       const np = { x: curr.x + n.dx, y: curr.y + n.dy, z: curr.z + n.dz };
       if (
-        Math.abs(np.x - state.traceSeed.x) > 3 ||
-        Math.abs(np.z - state.traceSeed.z) > 3 ||
+        Math.abs(np.x - state.traceSeed.x) > 4 ||
+        Math.abs(np.z - state.traceSeed.z) > 4 ||
         np.y < state.traceSeed.y - 5 ||
         np.y > state.traceSeed.y + 12
       ) {
@@ -373,6 +304,7 @@ export default defineSkill({
 
     state.breakingPos = null;
     state.breakStartTick = 0;
+    state.chopApproachStartTick = null;
 
     state.lastNavTick = -999;
     state.lastProgressTick = ctx.tick;
@@ -383,6 +315,16 @@ export default defineSkill({
     state.sweepDrop = null;
     state.sweepStandTicks = 0;
     state.skippedDrops = new Set();
+  },
+
+  resume(ctx) {
+    const state = ctx.skillState;
+    state.breakingPos = null;
+    state.lastNavTick = -999;
+    state.lastProgressTick = ctx.tick;
+    state.lastProgressPos = isEntityValid(ctx?.bot) ? { ...ctx.bot.location } : null;
+    state.stallCount = 0;
+    state.chopApproachStartTick = null;
   },
 
   tick(ctx) {
@@ -463,6 +405,7 @@ export default defineSkill({
         equipBestTool(ctx.bot, "axe");
         state.phase = "chop";
         state.breakingPos = null;
+        state.chopApproachStartTick = null;
         return SkillResult.running();
       }
 
@@ -470,17 +413,15 @@ export default defineSkill({
         if (ctx.budget?.canScan && !ctx.budget.canScan()) {
           return SkillResult.running();
         }
-        state.approachPos = findApproachPos(ctx, base, botPos);
+        state.approachPos =
+          findAdjacentStandablePos(ctx, base) ?? fallbackApproachPos(base, botPos);
       }
 
       if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
         const navGoal = state.approachPos;
         const speed = clampSpeed(MOVE_SPEED);
         lookAtPos(ctx, navGoal);
-        const nav = navigateTo(ctx, navGoal, speed);
-        if (isNavEmpty(nav)) {
-          moveDirectTo(ctx, navGoal, speed);
-        }
+        navigateTo(ctx, navGoal, speed);
         state.lastNavTick = ctx.tick;
       }
 
@@ -515,6 +456,7 @@ export default defineSkill({
         stopBreaking(ctx);
         stopMoving(ctx);
         state.breakingPos = null;
+        state.chopApproachStartTick = null;
         state.phase = "sweep";
         state.sweepStartTick = ctx.tick;
         state.sweepDrop = null;
@@ -532,6 +474,7 @@ export default defineSkill({
           state.gathered++;
           state.breakingPos = null;
         }
+        state.chopApproachStartTick = null;
         state.trunkLogs.shift();
         return SkillResult.running();
       }
@@ -546,6 +489,16 @@ export default defineSkill({
         }
         // Skip log if vertically out of ground reach
         if (targetLog.y - botPos.y > MAX_CHOP_HEIGHT_ABOVE_BASE) {
+          state.chopApproachStartTick = null;
+          state.trunkLogs.shift();
+          return SkillResult.running();
+        }
+        if (state.chopApproachStartTick === null || state.chopApproachStartTick === undefined) {
+          state.chopApproachStartTick = ctx.tick;
+        } else if (ctx.tick - state.chopApproachStartTick >= CHOP_APPROACH_TIMEOUT_TICKS) {
+          stopMoving(ctx);
+          state.failedKeys.add(posKey(targetLog));
+          state.chopApproachStartTick = null;
           state.trunkLogs.shift();
           return SkillResult.running();
         }
@@ -553,6 +506,7 @@ export default defineSkill({
         return SkillResult.running();
       }
 
+      state.chopApproachStartTick = null;
       stopMoving(ctx);
       lookAtPos(ctx, center);
 
@@ -573,13 +527,20 @@ export default defineSkill({
 
     // Phase 5: Sweep nearby item drops after tree or target count
     if (state.phase === "sweep") {
-      if (ctx.tick - state.sweepStartTick >= SWEEP_MAX_TICKS) {
+      const finishSweep = () => {
         stopMoving(ctx);
         if (state.gathered >= state.targetCount) {
           return SkillResult.success(`chopped ${state.gathered} logs`);
         }
+        state.scanOrigin = floorPos(botPos);
+        state.scanPass = 0;
+        state.scanRingIdx = 0;
         state.phase = "scan";
         return SkillResult.running();
+      };
+
+      if (ctx.tick - state.sweepStartTick >= SWEEP_MAX_TICKS) {
+        return finishSweep();
       }
 
       if (!isEntityValid(state.sweepDrop)) {
@@ -589,12 +550,7 @@ export default defineSkill({
       }
 
       if (!state.sweepDrop) {
-        stopMoving(ctx);
-        if (state.gathered >= state.targetCount) {
-          return SkillResult.success(`chopped ${state.gathered} logs`);
-        }
-        state.phase = "scan";
-        return SkillResult.running();
+        return finishSweep();
       }
 
       let dropPos;
@@ -615,10 +571,7 @@ export default defineSkill({
           state.sweepDrop = null;
         }
       } else if (ctx.tick - state.lastNavTick >= 12) {
-        const nav = navigateTo(ctx, dropPos, speed);
-        if (isNavEmpty(nav)) {
-          moveDirectTo(ctx, dropPos, speed);
-        }
+        navigateTo(ctx, dropPos, speed);
         state.lastNavTick = ctx.tick;
       }
 

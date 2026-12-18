@@ -3,8 +3,11 @@ import {
   breakBlockAt,
   dist,
   equipBestTool,
+  findAdjacentStandablePos,
   floorPos,
   getBlockSafe,
+  hasLineOfSight,
+  isEntityValid,
   lookAtPos,
   moveDirectTo,
   navigateTo,
@@ -16,10 +19,11 @@ const DEFAULT_COUNT = 16;
 const SCAN_RADIUS = 20;
 const MAX_BLOCK_CHECKS = 24;
 const REACH_DIST = 4.6;
-const APPROACH_RANGE = 3.5;
 const BREAK_TIMEOUT_TICKS = 140;
 const NAV_REFRESH_TICKS = 18;
 const STALL_CHECK_TICKS = 25;
+const SWEEP_RADIUS = 6;
+const SWEEP_MAX_TICKS = 60;
 
 const RESOURCES = Object.freeze({
   stone: {
@@ -82,6 +86,16 @@ const TIER_RANK = Object.freeze({
 
 const LAVA_IDS = new Set(["minecraft:lava", "minecraft:flowing_lava"]);
 
+const DROP_HAZARD_IDS = new Set([
+  "minecraft:lava",
+  "minecraft:flowing_lava",
+  "minecraft:fire",
+  "minecraft:soul_fire",
+  "minecraft:campfire",
+  "minecraft:soul_campfire",
+  "minecraft:magma"
+]);
+
 const NEIGHBORS_6 = Object.freeze([
   { dx: 1, dy: 0, dz: 0 },
   { dx: -1, dy: 0, dz: 0 },
@@ -112,17 +126,6 @@ function posKey(p) {
   return `${p.x},${p.y},${p.z}`;
 }
 
-function isBotValid(bot) {
-  if (!bot) return false;
-  try {
-    if (typeof bot.isValid === "function") return bot.isValid();
-    if (typeof bot.isValid === "boolean") return bot.isValid;
-    return Boolean(bot.location);
-  } catch {
-    return false;
-  }
-}
-
 function getArgs(ctx, args) {
   return args ?? ctx?.args ?? {};
 }
@@ -133,6 +136,12 @@ function getEyePos(botPos) {
 
 function blockCenter(p) {
   return { x: p.x + 0.5, y: p.y + 0.5, z: p.z + 0.5 };
+}
+
+function isBlockSolid(block) {
+  if (!block) return true;
+  if (typeof block.isSolid === "boolean") return block.isSolid;
+  return !block.isAir && !block.isLiquid;
 }
 
 function getToolTierRank(itemId) {
@@ -158,8 +167,10 @@ function isBlockUnderFeet(botPos, blockPos) {
   return blockPos.x === feet.x && blockPos.z === feet.z && blockPos.y === feet.y - 1;
 }
 
-function checkLavaAdjacent(ctx, pos) {
+// Single 6-neighbor pass: fails unsafe on lava/unloaded and checks for at least one non-solid, non-liquid face
+function checkExposedAndSafe(ctx, pos) {
   let checks = 0;
+  let exposed = false;
   for (const n of NEIGHBORS_6) {
     const neighbor = getBlockSafe(ctx.dimension, {
       x: pos.x + n.dx,
@@ -168,10 +179,13 @@ function checkLavaAdjacent(ctx, pos) {
     });
     checks++;
     if (!neighbor || LAVA_IDS.has(neighbor.typeId)) {
-      return { unsafe: true, checks };
+      return { unsafe: true, exposed: false, checks };
+    }
+    if (!isBlockSolid(neighbor) && !neighbor.isLiquid) {
+      exposed = true;
     }
   }
-  return { unsafe: false, checks };
+  return { unsafe: false, exposed, checks };
 }
 
 function stepResourceScan(ctx, state) {
@@ -181,7 +195,7 @@ function stepResourceScan(ctx, state) {
   let checks = 0;
   let found = null;
 
-  // Reserve room for 6-neighbor lava check when a match is found
+  // Reserve room for 6-neighbor exposed/lava check when a match is found
   while (checks + 7 <= MAX_BLOCK_CHECKS && state.scanPass < DY_PASSES.length) {
     if (state.scanRingIdx >= RING_OFFSETS.length) {
       state.scanPass++;
@@ -209,10 +223,13 @@ function stepResourceScan(ctx, state) {
       continue;
     }
 
-    const lavaCheck = checkLavaAdjacent(ctx, p);
-    checks += lavaCheck.checks;
-    if (lavaCheck.unsafe) {
+    const check = checkExposedAndSafe(ctx, p);
+    checks += check.checks;
+    if (check.unsafe) {
       state.skippedKeys.add(key);
+      continue;
+    }
+    if (!check.exposed) {
       continue;
     }
 
@@ -256,10 +273,13 @@ function stepTraceVein(ctx, state) {
 
       if (!block || !spec.blocks.has(block.typeId)) continue;
 
-      const lavaCheck = checkLavaAdjacent(ctx, np);
-      checks += lavaCheck.checks;
-      if (lavaCheck.unsafe) {
+      const check = checkExposedAndSafe(ctx, np);
+      checks += check.checks;
+      if (check.unsafe) {
         state.skippedKeys.add(key);
+        continue;
+      }
+      if (!check.exposed) {
         continue;
       }
 
@@ -272,16 +292,90 @@ function stepTraceVein(ctx, state) {
   return state.traceQueue.length === 0 || state.veinBlocks.length >= remaining;
 }
 
+function pickSafeSweepDrop(ctx, state) {
+  if (ctx.budget?.canScan && !ctx.budget.canScan()) {
+    return { waiting: true, entity: null };
+  }
+
+  let items;
+  try {
+    items = ctx.dimension.getEntities({
+      type: "minecraft:item",
+      location: ctx.bot.location,
+      maxDistance: SWEEP_RADIUS
+    });
+  } catch {
+    return { waiting: false, entity: null };
+  }
+
+  if (!items || items.length === 0) return { waiting: false, entity: null };
+
+  const botPos = ctx.bot.location;
+  const candidates = [];
+  for (const item of items) {
+    if (!isEntityValid(item)) continue;
+    if (state.skippedDrops.has(item.id)) continue;
+    try {
+      candidates.push({ item, d: dist(botPos, item.location) });
+    } catch {}
+  }
+
+  candidates.sort((a, b) => a.d - b.d);
+
+  let checks = 0;
+  let picked = null;
+
+  for (const c of candidates) {
+    if (checks + 2 > MAX_BLOCK_CHECKS) break;
+    let loc;
+    try {
+      loc = c.item.location;
+    } catch {
+      continue;
+    }
+    const atBlock = getBlockSafe(ctx.dimension, loc);
+    const belowBlock = getBlockSafe(ctx.dimension, { x: loc.x, y: loc.y - 0.5, z: loc.z });
+    checks += 2;
+
+    if (
+      (atBlock && DROP_HAZARD_IDS.has(atBlock.typeId)) ||
+      (belowBlock && DROP_HAZARD_IDS.has(belowBlock.typeId))
+    ) {
+      state.skippedDrops.add(c.item.id);
+      continue;
+    }
+
+    picked = c.item;
+    break;
+  }
+
+  if (checks > 0) ctx.budget?.consumeScan?.(checks);
+  return { waiting: false, entity: picked };
+}
+
+function beginSweep(ctx, state) {
+  stopBreaking(ctx);
+  stopMoving(ctx);
+  state.breakingPos = null;
+  state.approachPos = null;
+  state.approachTargetKey = null;
+  state.phase = "sweep";
+  state.sweepStartTick = ctx.tick;
+  state.sweepDrop = null;
+  state.sweepStandTicks = 0;
+  state.lastNavTick = -999;
+}
+
 export default defineSkill({
   id: "mineVein",
   category: "gathering",
   priority: SkillPriority.SURVIVAL,
   interruptible: true,
   isReflex: false,
-  description: "Scans within 20 blocks for stone/coal/iron/copper/sand/dirt, equips best tool, and mines safely while skipping blocks adjacent to lava.",
+  description: "Scans within 20 blocks for exposed stone/coal/iron/copper/sand/dirt, equips best tool, mines safely avoiding lava, and sweeps drops.",
 
   canRun(ctx, args) {
-    if (!isBotValid(ctx?.bot)) return false;
+    if (!isEntityValid(ctx?.bot)) return false;
     const eff = getArgs(ctx, args);
     const res = typeof eff.resource === "string" ? eff.resource.toLowerCase() : "";
     return Boolean(RESOURCES[res]);
@@ -298,7 +392,15 @@ export default defineSkill({
     state.mined = 0;
     state.phase = "scan";
 
-    state.scanOrigin = isBotValid(ctx?.bot)
+    state.toolOk = true;
+    state.toolFailReason = null;
+    if (isEntityValid(ctx?.bot) && state.resource) {
+      const toolStatus = ensureResourceTool(ctx.bot, RESOURCES[state.resource]);
+      state.toolOk = toolStatus.ok;
+      state.toolFailReason = toolStatus.reason ?? null;
+    }
+
+    state.scanOrigin = isEntityValid(ctx?.bot)
       ? floorPos(ctx.bot.location)
       : { x: 0, y: 64, z: 0 };
     state.scanPass = 0;
@@ -309,27 +411,51 @@ export default defineSkill({
     state.traceSeen = new Set();
     state.veinBlocks = [];
 
+    state.approachPos = null;
+    state.approachTargetKey = null;
     state.breakingPos = null;
     state.breakStartTick = 0;
     state.lastNavTick = -999;
     state.lastProgressTick = ctx.tick;
-    state.lastProgressPos = isBotValid(ctx?.bot) ? { ...ctx.bot.location } : null;
+    state.lastProgressPos = isEntityValid(ctx?.bot) ? { ...ctx.bot.location } : null;
     state.stallCount = 0;
+
+    state.sweepStartTick = 0;
+    state.sweepDrop = null;
+    state.sweepStandTicks = 0;
+    state.skippedDrops = new Set();
+  },
+
+  resume(ctx) {
+    const state = ctx.skillState;
+    state.breakingPos = null;
+    state.approachPos = null;
+    state.approachTargetKey = null;
+    state.lastNavTick = -999;
+    state.lastProgressTick = ctx.tick;
+    state.lastProgressPos = isEntityValid(ctx?.bot) ? { ...ctx.bot.location } : null;
+    state.stallCount = 0;
+
+    if (isEntityValid(ctx?.bot) && state.resource && RESOURCES[state.resource]) {
+      const toolStatus = ensureResourceTool(ctx.bot, RESOURCES[state.resource]);
+      state.toolOk = toolStatus.ok;
+      state.toolFailReason = toolStatus.reason ?? null;
+    }
   },
 
   tick(ctx) {
-    if (!isBotValid(ctx?.bot)) return SkillResult.failed("bot_invalid");
+    if (!isEntityValid(ctx?.bot)) return SkillResult.failed("bot_invalid");
 
     const state = ctx.skillState;
     if (!state.resource) return SkillResult.failed("invalid_resource");
 
-    const spec = RESOURCES[state.resource];
-    const toolStatus = ensureResourceTool(ctx.bot, spec);
-    if (!toolStatus.ok) {
+    if (!state.toolOk) {
       stopBreaking(ctx);
       stopMoving(ctx);
-      return SkillResult.failed(toolStatus.reason);
+      return SkillResult.failed(state.toolFailReason ?? "insufficient_tool");
     }
+
+    const spec = RESOURCES[state.resource];
 
     let botPos;
     try {
@@ -338,14 +464,13 @@ export default defineSkill({
       return SkillResult.failed("bot_invalid");
     }
 
-    if (state.mined >= state.targetCount) {
-      stopBreaking(ctx);
-      stopMoving(ctx);
-      return SkillResult.success(`mined ${state.mined} ${state.resource}`);
-    }
-
     // Phase 1: Incremental scan within 20 blocks
     if (state.phase === "scan") {
+      if (state.mined >= state.targetCount) {
+        beginSweep(ctx, state);
+        return SkillResult.running();
+      }
+
       const seed = stepResourceScan(ctx, state);
       if (seed) {
         state.traceQueue = [seed];
@@ -363,7 +488,7 @@ export default defineSkill({
       return SkillResult.running();
     }
 
-    // Phase 2: Trace connected safe vein blocks (<= 24 checks/tick)
+    // Phase 2: Trace connected safe exposed vein blocks (<= 24 checks/tick)
     if (state.phase === "trace") {
       const done = stepTraceVein(ctx, state);
       if (!done) return SkillResult.running();
@@ -378,6 +503,8 @@ export default defineSkill({
       );
       state.phase = "mine";
       state.breakingPos = null;
+      state.approachPos = null;
+      state.approachTargetKey = null;
       state.lastNavTick = -999;
       state.lastProgressTick = ctx.tick;
       state.lastProgressPos = { ...botPos };
@@ -385,13 +512,76 @@ export default defineSkill({
       return SkillResult.running();
     }
 
-    // Phase 3: Approach and mine each safe block in the vein
-    if (state.veinBlocks.length === 0) {
-      stopBreaking(ctx);
-      state.breakingPos = null;
-      state.phase = "scan";
+    // Phase 4: Bounded drop sweep after finishing a vein or reaching targetCount
+    if (state.phase === "sweep") {
+      const finishSweep = () => {
+        stopMoving(ctx);
+        if (state.mined >= state.targetCount) {
+          return SkillResult.success(`mined ${state.mined} ${state.resource}`);
+        }
+        state.scanOrigin = floorPos(botPos);
+        state.scanPass = 0;
+        state.scanRingIdx = 0;
+        state.phase = "scan";
+        return SkillResult.running();
+      };
+
+      if (ctx.tick - state.sweepStartTick >= SWEEP_MAX_TICKS) {
+        return finishSweep();
+      }
+
+      if (!isEntityValid(state.sweepDrop)) {
+        state.sweepDrop = null;
+        const nextDrop = pickSafeSweepDrop(ctx, state);
+        if (nextDrop.waiting) return SkillResult.running();
+        state.sweepDrop = nextDrop.entity;
+        state.sweepStandTicks = 0;
+        state.lastNavTick = -999;
+      }
+
+      if (!state.sweepDrop) {
+        return finishSweep();
+      }
+
+      let dropPos;
+      try {
+        dropPos = state.sweepDrop.location;
+      } catch {
+        state.sweepDrop = null;
+        return SkillResult.running();
+      }
+
+      const d = dist(botPos, dropPos);
+      if (d <= 1.25) {
+        moveDirectTo(ctx, dropPos, 1.0);
+        state.sweepStandTicks++;
+        if (state.sweepStandTicks >= 20) {
+          state.skippedDrops.add(state.sweepDrop.id);
+          state.sweepDrop = null;
+        }
+      } else if (ctx.tick - state.lastNavTick >= 12) {
+        navigateTo(ctx, dropPos, 1.0);
+        state.lastNavTick = ctx.tick;
+      }
+
       return SkillResult.running();
     }
+
+    // Phase 3: Approach and mine each safe block in the vein
+    if (state.mined >= state.targetCount || state.veinBlocks.length === 0) {
+      beginSweep(ctx, state);
+      return SkillResult.running();
+    }
+
+    const advanceVeinTarget = () => {
+      state.veinBlocks.shift();
+      state.approachPos = null;
+      state.approachTargetKey = null;
+      state.lastNavTick = -999;
+      state.lastProgressTick = ctx.tick;
+      state.lastProgressPos = { ...botPos };
+      state.stallCount = 0;
+    };
 
     const target = state.veinBlocks[0];
     const targetKey = posKey(target);
@@ -410,11 +600,10 @@ export default defineSkill({
         state.breakingPos = null;
       }
       state.skippedKeys.add(targetKey);
-      state.veinBlocks.shift();
+      advanceVeinTarget();
 
-      if (state.mined >= state.targetCount) {
-        stopMoving(ctx);
-        return SkillResult.success(`mined ${state.mined} ${state.resource}`);
+      if (state.mined >= state.targetCount || state.veinBlocks.length === 0) {
+        beginSweep(ctx, state);
       }
       return SkillResult.running();
     }
@@ -423,24 +612,25 @@ export default defineSkill({
       stopBreaking(ctx);
       state.breakingPos = null;
       state.skippedKeys.add(targetKey);
-      state.veinBlocks.shift();
+      advanceVeinTarget();
       return SkillResult.running();
     }
 
     const center = blockCenter(target);
     const reach = dist(getEyePos(botPos), center);
 
-    if (reach > REACH_DIST) {
-      if (state.breakingPos) {
-        stopBreaking(ctx);
-        state.breakingPos = null;
-      }
+    const ensureApproachPos = (maxChecks) => {
+      if (state.approachTargetKey === targetKey) return true;
+      if (ctx.budget?.canScan && !ctx.budget.canScan()) return false;
+      state.approachPos = findAdjacentStandablePos(ctx, target, maxChecks);
+      state.approachTargetKey = targetKey;
+      return true;
+    };
 
+    const stepApproachMove = () => {
+      const navGoal = state.approachPos ?? center;
       if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
-        const nav = navigateTo(ctx, center, 1.0);
-        if (!nav && reach <= APPROACH_RANGE + 3) {
-          moveDirectTo(ctx, center, 1.0);
-        }
+        navigateTo(ctx, navGoal, 1.0);
         state.lastNavTick = ctx.tick;
       }
 
@@ -453,9 +643,8 @@ export default defineSkill({
           if (state.stallCount >= 3) {
             stopMoving(ctx);
             state.skippedKeys.add(targetKey);
-            state.veinBlocks.shift();
-            state.stallCount = 0;
-            return SkillResult.running();
+            advanceVeinTarget();
+            return;
           }
           try {
             ctx.bot.jump();
@@ -464,24 +653,57 @@ export default defineSkill({
         state.lastProgressPos = { ...botPos };
         state.lastProgressTick = ctx.tick;
       }
+    };
 
+    if (reach > REACH_DIST) {
+      if (state.breakingPos) {
+        stopBreaking(ctx);
+        state.breakingPos = null;
+        state.lastNavTick = -999;
+        state.lastProgressTick = ctx.tick;
+        state.lastProgressPos = { ...botPos };
+        state.stallCount = 0;
+      }
+
+      if (!ensureApproachPos(21)) return SkillResult.running();
+      stepApproachMove();
       return SkillResult.running();
     }
 
-    // Re-check lava adjacency right before starting to break
+    // Starting to break a new block: verify LOS, re-check lava/safety, and equip tool once
     if (!state.breakingPos || posKey(state.breakingPos) !== targetKey) {
-      const lavaCheck = checkLavaAdjacent(ctx, target);
-      ctx.budget?.consumeScan?.(lavaCheck.checks);
-      if (lavaCheck.unsafe) {
-        state.skippedKeys.add(targetKey);
-        state.veinBlocks.shift();
+      if (ctx.budget?.canScan && !ctx.budget.canScan()) {
         return SkillResult.running();
+      }
+
+      if (!hasLineOfSight(ctx, center, 8)) {
+        if (!ensureApproachPos(15)) return SkillResult.running();
+        stepApproachMove();
+        return SkillResult.running();
+      }
+
+      const safeCheck = checkExposedAndSafe(ctx, target);
+      ctx.budget?.consumeScan?.(safeCheck.checks);
+      if (safeCheck.unsafe) {
+        state.skippedKeys.add(targetKey);
+        advanceVeinTarget();
+        return SkillResult.running();
+      }
+
+      const toolStatus = ensureResourceTool(ctx.bot, spec);
+      state.toolOk = toolStatus.ok;
+      state.toolFailReason = toolStatus.reason ?? null;
+      if (!toolStatus.ok) {
+        stopBreaking(ctx);
+        stopMoving(ctx);
+        return SkillResult.failed(toolStatus.reason);
       }
 
       stopMoving(ctx);
       lookAtPos(ctx, center);
       state.breakingPos = target;
       state.breakStartTick = ctx.tick;
+      state.stallCount = 0;
       breakBlockAt(ctx, target);
       return SkillResult.running();
     }
@@ -491,7 +713,7 @@ export default defineSkill({
       stopBreaking(ctx);
       state.breakingPos = null;
       state.skippedKeys.add(targetKey);
-      state.veinBlocks.shift();
+      advanceVeinTarget();
     }
 
     return SkillResult.running();

@@ -1,11 +1,13 @@
 import { world } from "@minecraft/server";
 import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js";
 import {
+  clampSpeed,
   dist,
   getBlockSafe,
+  isEntityValid,
   lookAtEntity,
   moveDirectTo,
-  navigateTo,
+  navigateToEntity,
   stopMoving
 } from "../../core/primitives.js";
 
@@ -42,30 +44,8 @@ const UNSAFE_IDS = new Set([
   "minecraft:soul_campfire"
 ]);
 
-function isEntityValid(entity) {
-  if (!entity) return false;
-  try {
-    if (typeof entity.isValid === "function") return entity.isValid();
-    if (typeof entity.isValid === "boolean") return entity.isValid;
-    return Boolean(entity.location);
-  } catch {
-    return false;
-  }
-}
-
 function getArgs(ctx, args) {
   return args ?? ctx?.args ?? {};
-}
-
-function clampSpeed(speed, fallback = 1.0) {
-  const val = Number.isFinite(speed) ? speed : fallback;
-  return Math.min(1.0, Math.max(0.05, val));
-}
-
-function isNavEmpty(nav) {
-  if (!nav) return true;
-  if (Array.isArray(nav.path)) return nav.path.length === 0;
-  return nav.isFullPath === false;
 }
 
 function resolveTargetName(ctx, args) {
@@ -134,24 +114,8 @@ function isStepBackSafe(ctx, pos) {
 }
 
 function issueApproachMove(ctx, target, targetPos, speed) {
-  const clamped = clampSpeed(speed, APPROACH_SPEED);
-  let nav = null;
-
-  try {
-    if (ctx.bot.isOnGround !== false) {
-      nav = ctx.bot.navigateToEntity?.(target, clamped) ?? null;
-    }
-  } catch {
-    nav = null;
-  }
-
-  if (isNavEmpty(nav)) {
-    nav = navigateTo(ctx, targetPos, clamped);
-  }
-
-  if (isNavEmpty(nav)) {
-    moveDirectTo(ctx, targetPos, clamped);
-  }
+  const clamped = clampSpeed(Number.isFinite(speed) ? speed : APPROACH_SPEED);
+  navigateToEntity(ctx, target, clamped);
 }
 
 export default defineSkill({
@@ -178,6 +142,14 @@ export default defineSkill({
     state.lastProgressPos = isEntityValid(ctx?.bot)
       ? { ...ctx.bot.location }
       : null;
+    state.stallCount = 0;
+  },
+
+  resume(ctx) {
+    const state = ctx.skillState;
+    state.lastNavTick = -999;
+    state.lastProgressTick = ctx.tick;
+    state.lastProgressPos = isEntityValid(ctx?.bot) ? { ...ctx.bot.location } : null;
     state.stallCount = 0;
   },
 
@@ -286,7 +258,7 @@ export default defineSkill({
       };
 
       if (isStepBackSafe(ctx, backPos)) {
-        moveDirectTo(ctx, backPos, clampSpeed(BACKOFF_SPEED, BACKOFF_SPEED));
+        moveDirectTo(ctx, backPos, clampSpeed(BACKOFF_SPEED));
       } else {
         stopMoving(ctx);
       }

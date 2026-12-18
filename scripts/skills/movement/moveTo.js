@@ -1,6 +1,9 @@
 import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js";
 import {
+  clampSpeed,
   dist,
+  isEntityValid,
+  isNavEmpty,
   lookAtPos,
   moveDirectTo,
   navigateTo,
@@ -14,17 +17,6 @@ const STALL_CHECK_TICKS = 25;
 const MIN_PROGRESS_DIST = 0.5;
 const MAX_STALL_COUNT = 3;
 const MAX_NAV_FAILS = 3;
-
-function isBotValid(bot) {
-  if (!bot) return false;
-  try {
-    if (typeof bot.isValid === "function") return bot.isValid();
-    if (typeof bot.isValid === "boolean") return bot.isValid;
-    return Boolean(bot.location);
-  } catch {
-    return false;
-  }
-}
 
 function getArgs(ctx, args) {
   return args ?? ctx?.args ?? {};
@@ -41,10 +33,21 @@ function parsePos(pos) {
   return { x, y, z };
 }
 
-function isNavEmpty(nav) {
-  if (!nav) return true;
-  if (Array.isArray(nav.path)) return nav.path.length === 0;
-  return nav.isFullPath === false;
+function issueMove(ctx, state) {
+  lookAtPos(ctx, state.targetPos);
+  const nav = navigateTo(ctx, state.targetPos, state.speed, { fallbackDirect: false });
+  state.lastNavTick = ctx.tick;
+
+  if (isNavEmpty(nav)) {
+    if (ctx.bot.isOnGround !== false) {
+      state.navFailCount++;
+    }
+    moveDirectTo(ctx, state.targetPos, state.speed);
+    return false;
+  }
+
+  state.navFailCount = 0;
+  return true;
 }
 
 export default defineSkill({
@@ -56,7 +59,7 @@ export default defineSkill({
   description: "Navigates to args.pos within args.range (default 2.5), failing with path_blocked if unreachable or timed out.",
 
   canRun(ctx, args) {
-    if (!isBotValid(ctx?.bot)) return false;
+    if (!isEntityValid(ctx?.bot)) return false;
     const eff = getArgs(ctx, args);
     return parsePos(eff.pos) !== null;
   },
@@ -66,8 +69,7 @@ export default defineSkill({
     const state = ctx.skillState;
     const targetPos = parsePos(eff.pos);
     const range = Number.isFinite(eff.range) && eff.range > 0 ? eff.range : DEFAULT_RANGE;
-    const rawSpeed = Number.isFinite(eff.speed) ? eff.speed : DEFAULT_SPEED;
-    const speed = Math.min(1.0, Math.max(0.05, rawSpeed));
+    const speed = clampSpeed(Number.isFinite(eff.speed) ? eff.speed : DEFAULT_SPEED);
 
     state.targetPos = targetPos;
     state.range = range;
@@ -78,7 +80,7 @@ export default defineSkill({
     state.stallCount = 0;
     state.navFailCount = 0;
 
-    if (!isBotValid(ctx?.bot) || !targetPos) {
+    if (!isEntityValid(ctx?.bot) || !targetPos) {
       state.timeoutTicks = 120;
       state.lastProgressPos = null;
       state.bestDist = Infinity;
@@ -96,16 +98,19 @@ export default defineSkill({
 
     if (initialDist <= range) return;
 
-    lookAtPos(ctx, state.targetPos);
-    const nav = navigateTo(ctx, state.targetPos, state.speed);
-    if (isNavEmpty(nav)) {
-      state.navFailCount = 1;
-      moveDirectTo(ctx, state.targetPos, state.speed);
-    }
+    issueMove(ctx, state);
+  },
+
+  resume(ctx) {
+    const state = ctx.skillState;
+    state.lastNavTick = -999;
+    state.lastProgressTick = ctx.tick;
+    state.lastProgressPos = isEntityValid(ctx?.bot) ? { ...ctx.bot.location } : null;
+    state.stallCount = 0;
   },
 
   tick(ctx) {
-    if (!isBotValid(ctx?.bot)) return SkillResult.failed("bot_invalid");
+    if (!isEntityValid(ctx?.bot)) return SkillResult.failed("bot_invalid");
 
     const state = ctx.skillState;
     if (!state.targetPos) return SkillResult.failed("invalid_pos");
@@ -129,19 +134,10 @@ export default defineSkill({
     }
 
     if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
-      lookAtPos(ctx, state.targetPos);
-      const nav = navigateTo(ctx, state.targetPos, state.speed);
-      state.lastNavTick = ctx.tick;
-
-      if (isNavEmpty(nav)) {
-        state.navFailCount++;
-        moveDirectTo(ctx, state.targetPos, state.speed);
-        if (state.navFailCount >= MAX_NAV_FAILS && state.stallCount >= 1) {
-          stopMoving(ctx);
-          return SkillResult.failed("path_blocked");
-        }
-      } else {
-        state.navFailCount = 0;
+      const ok = issueMove(ctx, state);
+      if (!ok && state.navFailCount >= MAX_NAV_FAILS && state.stallCount >= 1) {
+        stopMoving(ctx);
+        return SkillResult.failed("path_blocked");
       }
     }
 
@@ -161,11 +157,7 @@ export default defineSkill({
         try {
           ctx.bot.jump();
         } catch {}
-        const nav = navigateTo(ctx, state.targetPos, state.speed);
-        if (isNavEmpty(nav)) {
-          moveDirectTo(ctx, state.targetPos, state.speed);
-        }
-        state.lastNavTick = ctx.tick;
+        issueMove(ctx, state);
       }
 
       state.lastProgressPos = { x: botPos.x, y: botPos.y, z: botPos.z };
