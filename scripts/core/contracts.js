@@ -33,7 +33,9 @@ export const SkillResult = Object.freeze({
  *   test: GameTest | null,    // used by primitives for relative coord translation
  *   dimension: Dimension,
  *   tick: number,             // system.currentTick
- *   sensors: SensorSnapshot,  // refreshed every 10-20 ticks
+ *   isMoving: boolean,        // true while primitives are actively commanding movement
+ *   lastMoveCmdTick: number,  // tick of the most recent movement command issued via primitives
+ *   sensors: SensorSnapshot,  // refreshed every 10-20 ticks (includes sensors.hunger, sensors.maxHunger)
  *   memory: NpcMemory,        // homePos, bedPos, chestPos, ownerName, teamId, recentChat[]
  *   skillState: object,       // scratchpad reset on skill start()
  *   budget: { canScan(): boolean, consumeScan(cost?: number): void },
@@ -51,9 +53,11 @@ export function defineSkill(spec) {
     priority: spec.priority ?? SkillPriority.SURVIVAL,
     interruptible: spec.interruptible ?? true,
     isReflex: spec.isReflex ?? false,
+    passive: Boolean(spec.passive ?? false),
     description: spec.description ?? "",
     canRun: spec.canRun ?? (() => true),
     start: spec.start ?? (() => {}),
+    resume: typeof spec.resume === "function" ? spec.resume : null,
     tick: spec.tick,
     stop: spec.stop ?? (() => {})
   });
@@ -63,6 +67,8 @@ export function createEmptySensors() {
   return {
     hp: 20,
     maxHp: 20,
+    hunger: 20,
+    maxHunger: 20,
     isInWater: false,
     isOnFire: false,
     nearLava: false,
