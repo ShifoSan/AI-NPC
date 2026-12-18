@@ -251,7 +251,7 @@ export function navigateToEntity(ctx, entity, speed = 1.0, options = {}) {
 
 export function stopMoving(ctx) {
   try {
-    ctx?.bot?.stopMoving();
+    ctx?.bot?.stopMoving?.();
   } catch (err) {
     warnThrottled("stopMoving", err);
   } finally {
@@ -453,7 +453,15 @@ export function hasLineOfSight(ctx, targetPosOrEntity, maxChecks = 8) {
   } catch {
     return false;
   }
-  if (!dimension || !botPos) return false;
+  if (
+    !dimension ||
+    !botPos ||
+    !Number.isFinite(botPos.x) ||
+    !Number.isFinite(botPos.y) ||
+    !Number.isFinite(botPos.z)
+  ) {
+    return false;
+  }
 
   const start = { x: botPos.x, y: botPos.y + 1.62, z: botPos.z };
   let end = null;
@@ -484,6 +492,7 @@ export function hasLineOfSight(ctx, targetPosOrEntity, maxChecks = 8) {
   }
 
   const d = dist(start, end);
+  if (!Number.isFinite(d)) return false;
   if (d < 0.8) return true;
 
   const budget = Math.max(1, Math.min(24, Math.floor(Number.isFinite(maxChecks) ? maxChecks : 8)));
@@ -726,6 +735,7 @@ export function dropItemExact(ctx, typeId, count, options = {}) {
     const take = Math.min(item.amount, remaining);
     if (take <= 0) continue;
 
+    let spawned = false;
     try {
       const stack =
         typeof item.clone === "function"
@@ -733,20 +743,26 @@ export function dropItemExact(ctx, typeId, count, options = {}) {
           : new ItemStack(item.typeId, take);
       stack.amount = take;
       dimension.spawnItem(stack, spawnPos);
+      spawned = true;
     } catch (err) {
       warnThrottled("dropItemExact", err);
-      continue;
     }
 
-    if (item.amount <= take) {
-      container.setItem(i, undefined);
-    } else {
-      item.amount -= take;
-      container.setItem(i, item);
-    }
+    if (!spawned) break;
 
-    dropped += take;
-    remaining -= take;
+    try {
+      if (item.amount <= take) {
+        container.setItem(i, undefined);
+      } else {
+        item.amount -= take;
+        container.setItem(i, item);
+      }
+      dropped += take;
+      remaining -= take;
+    } catch (err) {
+      warnThrottled("dropItemExact", err);
+      break;
+    }
   }
 
   return dropped;

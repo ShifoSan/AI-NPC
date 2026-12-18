@@ -85,22 +85,22 @@ Lane A MUST implement these exact exports; Lanes B–G MUST consume them rather 
 ### Wave 1 — Lane A: Core Contracts & Primitives
 **Files:** `scripts/core/contracts.js`, `scripts/core/primitives.js`
 
-- [x] **CORE-01** (`scripts/core/contracts.js`) — **Extend `defineSkill` & `createEmptySensors`**
+- [R] **CORE-01** (`scripts/core/contracts.js`) — **Extend `defineSkill` & `createEmptySensors`**
   - Add `passive: Boolean(spec.passive ?? false)` and `resume: typeof spec.resume === "function" ? spec.resume : null` to `defineSkill`.
   - Add `hunger: 20` and `maxHunger: 20` to `createEmptySensors()`.
   - **Acceptance:** Existing skill definitions remain valid without changes; `defineSkill({ id, tick, passive: true })` exposes frozen `passive: true` and `resume: null`.
 
-- [x] **CORE-02** (`scripts/core/primitives.js`) — **Add movement intent tracking & `fallbackDirect` option**
+- [R] **CORE-02** (`scripts/core/primitives.js`) — **Add movement intent tracking & `fallbackDirect` option**
   - Add `isNavEmpty(nav)` export matching the Section 2 contract; make `isNavResultUsable(nav)` consistent with `!isNavEmpty(nav)`.
   - Update `navigateTo(ctx, worldPos, speed = 1.0, options = {})` and `navigateToEntity(ctx, entity, speed = 1.0, options = {})` to support `options.fallbackDirect` (default `true`). When `fallbackDirect === false`, return `null` without calling `moveDirectTo` if airborne or path is empty.
   - Set `ctx.isMoving = true` and `ctx.lastMoveCmdTick = ctx.tick ?? system.currentTick` inside `navigateTo`, `navigateToEntity`, `moveDirectTo`, and `steerToward` whenever a movement call executes. Set `ctx.isMoving = false` in `stopMoving(ctx)`.
   - **Acceptance:** Calling `navigateTo(ctx, pos, 1.0, { fallbackDirect: false })` on a blocked spot returns `null` without moving the bot; `stopMoving(ctx)` clears `ctx.isMoving`.
 
-- [x] **CORE-03** (`scripts/core/primitives.js`) — **Add shared entity, hunger, and weapon helpers**
+- [R] **CORE-03** (`scripts/core/primitives.js`) — **Add shared entity, hunger, and weapon helpers**
   - Export `isEntityAlive(entity)`, `getHunger(bot)`, `WEAPON_PRIORITY`, and `equipBestWeapon(bot)` per Section 2.
   - **Acceptance:** All helpers handle invalid/unloaded entities and missing components without throwing.
 
-- [x] **CORE-04** (`scripts/core/primitives.js`) — **Add shared terrain, LOS, and exact drop helpers**
+- [R] **CORE-04** (`scripts/core/primitives.js`) — **Add shared terrain, LOS, and exact drop helpers**
   - Export `findAdjacentStandablePos(ctx, worldBlockPos, maxChecks = 24)` (checks cardinal `dy in [0, 1, -1]`, respects `HAZARD_IDS`, consumes scan budget, returns center `{ x: col.x + 0.5, y: ny, z: col.z + 0.5 }` or `null`).
   - Export `findSurfaceY(dimension, x, approxY, z, maxDelta = 4)` returning `{ y, checks }`.
   - Export `hasLineOfSight(ctx, targetPosOrEntity, maxChecks = 8)` ray-stepping up to `maxChecks` intermediate blocks from eye height to target center.
