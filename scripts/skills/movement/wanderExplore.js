@@ -3,6 +3,8 @@ import {
   dist,
   floorPos,
   getBlockSafe,
+  isEntityValid,
+  isNavEmpty,
   lookAtPos,
   navigateTo,
   stopMoving
@@ -42,17 +44,6 @@ const HAZARD_IDS = new Set([
   "minecraft:powder_snow",
   "minecraft:wither_rose"
 ]);
-
-function isBotValid(bot) {
-  if (!bot) return false;
-  try {
-    if (typeof bot.isValid === "function") return bot.isValid();
-    if (typeof bot.isValid === "boolean") return bot.isValid;
-    return Boolean(bot.location);
-  } catch {
-    return false;
-  }
-}
 
 function getArgs(ctx, args) {
   return args ?? ctx?.args ?? {};
@@ -163,7 +154,6 @@ function stepCandidateScan(ctx, state) {
       const gy = state.groundY;
 
       if (state.neighborDepth === 0) {
-        // Check head/feet level at neighbor for lava/water
         const side = getBlockSafe(ctx.dimension, { x: nx, y: gy + 1, z: nz });
         checks++;
         if (!side || isHazardous(side)) {
@@ -201,7 +191,6 @@ function stepCandidateScan(ctx, state) {
         const drop2 = getBlockSafe(ctx.dimension, { x: nx, y: gy - 2, z: nz });
         checks++;
         if (!drop2 || isHazardous(drop2) || !drop2.isSolid) {
-          // Drop >= 3 blocks (cliff) or hazardous floor
           advanceCandidate(state);
           continue;
         }
@@ -224,7 +213,7 @@ export default defineSkill({
   description: "Picks a safe dry surface block 12-28 blocks away (avoiding lava, water, and cliffs) and walks there.",
 
   canRun(ctx) {
-    return isBotValid(ctx?.bot);
+    return isEntityValid(ctx?.bot);
   },
 
   start(ctx, args) {
@@ -234,7 +223,7 @@ export default defineSkill({
     const maxDist =
       Number.isFinite(eff.maxDist) && eff.maxDist >= minDist ? eff.maxDist : DEFAULT_MAX_DIST;
 
-    const origin = isBotValid(ctx?.bot) ? floorPos(ctx.bot.location) : { x: 0, y: 64, z: 0 };
+    const origin = isEntityValid(ctx?.bot) ? floorPos(ctx.bot.location) : { x: 0, y: 64, z: 0 };
     state.baseY = origin.y;
     state.candidates = buildCandidates(origin, minDist, maxDist);
     state.candidateIndex = 0;
@@ -245,25 +234,31 @@ export default defineSkill({
     state.walkStartTick = ctx.tick;
     state.lastNavTick = ctx.tick;
     state.lastProgressTick = ctx.tick;
-    state.lastProgressPos = isBotValid(ctx?.bot) ? { ...ctx.bot.location } : null;
+    state.lastProgressPos = isEntityValid(ctx?.bot) ? { ...ctx.bot.location } : null;
     state.stallCount = 0;
     state.repicks = 0;
   },
 
+  resume(ctx) {
+    const state = ctx.skillState;
+    state.lastNavTick = -999;
+    state.lastProgressTick = ctx.tick;
+    state.lastProgressPos = isEntityValid(ctx?.bot) ? { ...ctx.bot.location } : null;
+    state.walkStartTick = ctx.tick;
+    state.stallCount = 0;
+  },
+
   tick(ctx) {
-    if (!isBotValid(ctx?.bot)) return SkillResult.failed("bot_invalid");
+    if (!isEntityValid(ctx?.bot)) return SkillResult.failed("bot_invalid");
 
     const state = ctx.skillState;
 
     if (state.phase === "scan") {
       const target = stepCandidateScan(ctx, state);
       if (target) {
-        lookAtPos(ctx, target);
-        const nav = navigateTo(ctx, target, 1.0);
-        const blocked =
-          !nav || (nav.isFullPath === false && (!Array.isArray(nav.path) || nav.path.length === 0));
-
-        if (!blocked) {
+        const nav = navigateTo(ctx, target, 1.0, { fallbackDirect: false });
+        if (!isNavEmpty(nav)) {
+          lookAtPos(ctx, target);
           state.targetPos = target;
           state.phase = "walk";
           state.walkStartTick = ctx.tick;

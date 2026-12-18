@@ -2,6 +2,7 @@ import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js
 import {
   dist,
   getBlockSafe,
+  isEntityValid,
   lookAtPos,
   moveDirectTo,
   navigateTo,
@@ -26,19 +27,13 @@ const HAZARD_IDS = new Set([
   "minecraft:magma"
 ]);
 
-function isEntityValid(entity) {
-  if (!entity) return false;
-  try {
-    if (typeof entity.isValid === "function") return entity.isValid();
-    if (typeof entity.isValid === "boolean") return entity.isValid;
-    return Boolean(entity.location);
-  } catch {
-    return false;
-  }
-}
-
 function getArgs(ctx, args) {
   return args ?? ctx?.args ?? {};
+}
+
+function getRadius(ctx, args) {
+  const eff = getArgs(ctx, args);
+  return Number.isFinite(eff.radius) && eff.radius > 0 ? eff.radius : DEFAULT_RADIUS;
 }
 
 function isDropInHazard(ctx, dropPos) {
@@ -122,16 +117,29 @@ export default defineSkill({
   isReflex: false,
   description: "Queries nearby minecraft:item entities within args.radius (default 14), skips drops in lava/fire, and walks over them to pick up.",
 
-  canRun(ctx) {
-    return isEntityValid(ctx?.bot);
+  canRun(ctx, args) {
+    if (!isEntityValid(ctx?.bot)) return false;
+    if (Array.isArray(ctx.sensors?.nearbyDrops) && ctx.sensors.nearbyDrops.length > 0) {
+      return true;
+    }
+    const radius = getRadius(ctx, args);
+    try {
+      const items = ctx.dimension?.getEntities?.({
+        type: "minecraft:item",
+        location: ctx.bot.location,
+        maxDistance: radius
+      });
+      return Boolean(items && items.length > 0);
+    } catch {
+      return false;
+    }
   },
 
   start(ctx, args) {
     const eff = getArgs(ctx, args);
     const state = ctx.skillState;
 
-    state.radius =
-      Number.isFinite(eff.radius) && eff.radius > 0 ? eff.radius : DEFAULT_RADIUS;
+    state.radius = getRadius(ctx, args);
     state.timeoutTicks =
       Number.isFinite(eff.timeoutTicks) && eff.timeoutTicks > 0
         ? eff.timeoutTicks
@@ -233,10 +241,7 @@ export default defineSkill({
 
     if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
       lookAtPos(ctx, dropPos);
-      const nav = navigateTo(ctx, dropPos, 1.1);
-      if (!nav && d <= 4.0) {
-        moveDirectTo(ctx, dropPos, 1.1);
-      }
+      navigateTo(ctx, dropPos, 1.0);
       state.lastNavTick = ctx.tick;
     }
 
@@ -256,7 +261,7 @@ export default defineSkill({
         try {
           ctx.bot.jump();
         } catch {}
-        navigateTo(ctx, dropPos, 1.1);
+        navigateTo(ctx, dropPos, 1.0);
         state.lastNavTick = ctx.tick;
       }
       state.lastProgressPos = { ...botPos };
