@@ -225,8 +225,11 @@ function stepResourceScan(ctx, state) {
 
     const check = checkExposedAndSafe(ctx, p);
     checks += check.checks;
-    if (check.unsafe || !check.exposed) {
+    if (check.unsafe) {
       state.skippedKeys.add(key);
+      continue;
+    }
+    if (!check.exposed) {
       continue;
     }
 
@@ -272,8 +275,11 @@ function stepTraceVein(ctx, state) {
 
       const check = checkExposedAndSafe(ctx, np);
       checks += check.checks;
-      if (check.unsafe || !check.exposed) {
+      if (check.unsafe) {
         state.skippedKeys.add(key);
+        continue;
+      }
+      if (!check.exposed) {
         continue;
       }
 
@@ -287,7 +293,9 @@ function stepTraceVein(ctx, state) {
 }
 
 function pickSafeSweepDrop(ctx, state) {
-  if (ctx.budget?.canScan && !ctx.budget.canScan()) return null;
+  if (ctx.budget?.canScan && !ctx.budget.canScan()) {
+    return { waiting: true, entity: null };
+  }
 
   let items;
   try {
@@ -297,10 +305,10 @@ function pickSafeSweepDrop(ctx, state) {
       maxDistance: SWEEP_RADIUS
     });
   } catch {
-    return null;
+    return { waiting: false, entity: null };
   }
 
-  if (!items || items.length === 0) return null;
+  if (!items || items.length === 0) return { waiting: false, entity: null };
 
   const botPos = ctx.bot.location;
   const candidates = [];
@@ -342,7 +350,7 @@ function pickSafeSweepDrop(ctx, state) {
   }
 
   if (checks > 0) ctx.budget?.consumeScan?.(checks);
-  return picked;
+  return { waiting: false, entity: picked };
 }
 
 function beginSweep(ctx, state) {
@@ -523,7 +531,10 @@ export default defineSkill({
       }
 
       if (!isEntityValid(state.sweepDrop)) {
-        state.sweepDrop = pickSafeSweepDrop(ctx, state);
+        state.sweepDrop = null;
+        const nextDrop = pickSafeSweepDrop(ctx, state);
+        if (nextDrop.waiting) return SkillResult.running();
+        state.sweepDrop = nextDrop.entity;
         state.sweepStandTicks = 0;
         state.lastNavTick = -999;
       }
@@ -562,6 +573,16 @@ export default defineSkill({
       return SkillResult.running();
     }
 
+    const advanceVeinTarget = () => {
+      state.veinBlocks.shift();
+      state.approachPos = null;
+      state.approachTargetKey = null;
+      state.lastNavTick = -999;
+      state.lastProgressTick = ctx.tick;
+      state.lastProgressPos = { ...botPos };
+      state.stallCount = 0;
+    };
+
     const target = state.veinBlocks[0];
     const targetKey = posKey(target);
 
@@ -579,10 +600,7 @@ export default defineSkill({
         state.breakingPos = null;
       }
       state.skippedKeys.add(targetKey);
-      state.veinBlocks.shift();
-      state.approachPos = null;
-      state.approachTargetKey = null;
-      state.stallCount = 0;
+      advanceVeinTarget();
 
       if (state.mined >= state.targetCount || state.veinBlocks.length === 0) {
         beginSweep(ctx, state);
@@ -593,10 +611,8 @@ export default defineSkill({
     if (isBlockUnderFeet(botPos, target)) {
       stopBreaking(ctx);
       state.breakingPos = null;
-      state.approachPos = null;
-      state.approachTargetKey = null;
       state.skippedKeys.add(targetKey);
-      state.veinBlocks.shift();
+      advanceVeinTarget();
       return SkillResult.running();
     }
 
@@ -627,10 +643,7 @@ export default defineSkill({
           if (state.stallCount >= 3) {
             stopMoving(ctx);
             state.skippedKeys.add(targetKey);
-            state.veinBlocks.shift();
-            state.approachPos = null;
-            state.approachTargetKey = null;
-            state.stallCount = 0;
+            advanceVeinTarget();
             return;
           }
           try {
@@ -646,6 +659,10 @@ export default defineSkill({
       if (state.breakingPos) {
         stopBreaking(ctx);
         state.breakingPos = null;
+        state.lastNavTick = -999;
+        state.lastProgressTick = ctx.tick;
+        state.lastProgressPos = { ...botPos };
+        state.stallCount = 0;
       }
 
       if (!ensureApproachPos(21)) return SkillResult.running();
@@ -669,9 +686,7 @@ export default defineSkill({
       ctx.budget?.consumeScan?.(safeCheck.checks);
       if (safeCheck.unsafe) {
         state.skippedKeys.add(targetKey);
-        state.veinBlocks.shift();
-        state.approachPos = null;
-        state.approachTargetKey = null;
+        advanceVeinTarget();
         return SkillResult.running();
       }
 
@@ -697,10 +712,8 @@ export default defineSkill({
     if (ctx.tick - state.breakStartTick >= BREAK_TIMEOUT_TICKS) {
       stopBreaking(ctx);
       state.breakingPos = null;
-      state.approachPos = null;
-      state.approachTargetKey = null;
       state.skippedKeys.add(targetKey);
-      state.veinBlocks.shift();
+      advanceVeinTarget();
     }
 
     return SkillResult.running();
