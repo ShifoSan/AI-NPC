@@ -2,10 +2,11 @@ import { world } from "@minecraft/server";
 import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js";
 import {
   dist,
+  dropItemExact,
   getInventoryCounts,
+  isEntityValid,
   lookAtEntity,
   navigateTo,
-  selectItemMatching,
   stopMoving
 } from "../../core/primitives.js";
 
@@ -16,17 +17,6 @@ function normalizeItemId(raw) {
   if (!raw || typeof raw !== "string") return null;
   const clean = raw.trim().toLowerCase();
   return clean.includes(":") ? clean : `minecraft:${clean}`;
-}
-
-function isEntityValid(entity) {
-  if (!entity) return false;
-  try {
-    if (typeof entity.isValid === "function") return entity.isValid();
-    if (typeof entity.isValid === "boolean") return entity.isValid;
-    return Boolean(entity.location);
-  } catch {
-    return false;
-  }
 }
 
 function findPlayer(dimension, playerName) {
@@ -47,9 +37,10 @@ export default defineSkill({
   category: "utility",
   priority: SkillPriority.COMMAND,
   interruptible: true,
-  description: "Walks to a named player, faces them, selects the requested item, and drops it.",
+  description: "Walks to a named player, faces them, and drops the exact requested item count.",
 
   canRun(ctx, args) {
+    if (!isEntityValid(ctx.bot)) return false;
     const playerName = args?.playerName ?? ctx.memory?.ownerName;
     const itemId = normalizeItemId(args?.item);
     if (!playerName || !itemId) return false;
@@ -62,7 +53,6 @@ export default defineSkill({
       playerName: args?.playerName ?? ctx.memory?.ownerName ?? null,
       itemId: normalizeItemId(args?.item),
       dropsTarget: Math.max(1, Math.min(64, Number(args?.count) || 1)),
-      dropsDone: 0,
       phase: "approach",
       faceTick: 0,
       lastNavTick: -999,
@@ -70,7 +60,15 @@ export default defineSkill({
     };
   },
 
+  resume(ctx) {
+    const s = ctx.skillState;
+    if (!s) return;
+    s.lastNavTick = -999;
+    s.startTick = ctx.tick;
+  },
+
   tick(ctx) {
+    if (!isEntityValid(ctx.bot)) return SkillResult.failed("bot_invalid");
     const s = ctx.skillState;
     if (!s.playerName) return SkillResult.failed("no_target_player");
     if (!s.itemId) return SkillResult.failed("no_item_specified");
@@ -102,7 +100,7 @@ export default defineSkill({
       }
 
       if (ctx.tick - s.lastNavTick >= 10) {
-        navigateTo(ctx, player.location, 1.1);
+        navigateTo(ctx, player.location, 1.0);
         s.lastNavTick = ctx.tick;
       }
       return SkillResult.running();
@@ -115,24 +113,19 @@ export default defineSkill({
       s.phase = "drop";
     }
 
-    const slot = selectItemMatching(ctx.bot, (id) => id === s.itemId);
-    if (slot === -1) {
-      return s.dropsDone > 0
-        ? SkillResult.success(`gave_${s.itemId}_to_${player.name}`)
-        : SkillResult.failed("missing_item");
+    const { counts } = getInventoryCounts(ctx.bot);
+    if ((counts[s.itemId] ?? 0) <= 0) {
+      return SkillResult.failed("missing_item");
     }
 
-    try {
-      ctx.bot.dropSelectedItem();
-    } catch {
-      return SkillResult.failed("drop_failed");
+    const dropped = dropItemExact(ctx, s.itemId, s.dropsTarget, {
+      targetPos: player.location,
+      throwDist: 1.8
+    });
+    if (dropped > 0) {
+      return SkillResult.success(`gave_${dropped}_${s.itemId}_to_${player.name}`);
     }
-
-    s.dropsDone++;
-    if (s.dropsDone >= s.dropsTarget) {
-      return SkillResult.success(`gave_${s.itemId}_to_${player.name}`);
-    }
-    return SkillResult.running();
+    return SkillResult.failed("drop_failed");
   },
 
   stop(ctx) {

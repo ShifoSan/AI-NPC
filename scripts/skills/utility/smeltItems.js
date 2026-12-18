@@ -1,11 +1,14 @@
+import { ItemStack } from "@minecraft/server";
 import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js";
 import {
   consumeItems,
   dist,
+  findAdjacentStandablePos,
   floorPos,
   getBlockSafe,
   getInventoryCounts,
   giveOrAddItem,
+  isEntityValid,
   lookAtPos,
   navigateTo,
   stopMoving
@@ -43,8 +46,8 @@ const FUEL_CHARGES = [
 
 const TICKS_PER_ITEM = 40;
 const WORKSTATION_RANGE = 4;
-const SCAN_RADIUS = 16;
-const SCAN_Y_RANGE = 4;
+const SCAN_RADIUS = 10;
+const SCAN_Y_RANGE = 3;
 const MAX_BLOCKS_PER_TICK = 20;
 const NAV_TIMEOUT_TICKS = 240;
 
@@ -52,6 +55,13 @@ function normalizeItemId(raw) {
   if (!raw || typeof raw !== "string") return null;
   const clean = raw.trim().toLowerCase();
   return clean.includes(":") ? clean : `minecraft:${clean}`;
+}
+
+function sameBlockPos(a, b) {
+  if (!a || !b) return false;
+  const fa = floorPos(a);
+  const fb = floorPos(b);
+  return fa.x === fb.x && fa.y === fb.y && fa.z === fb.z;
 }
 
 function pickSmeltable(counts, requestedItem) {
@@ -108,8 +118,15 @@ export default defineSkill({
   description: "Smelts raw ores or meat at a nearby furnace using coal, charcoal, or planks.",
 
   canRun(ctx, args) {
+    if (!isEntityValid(ctx.bot)) return false;
+    if (ctx.skillState?.inProgress === true && Boolean(ctx.skillState?.outputId)) {
+      return true;
+    }
     const { counts } = getInventoryCounts(ctx.bot);
-    return Boolean(pickSmeltable(counts, args?.item) && pickFuel(counts));
+    const hasFuel =
+      Boolean(pickFuel(counts)) ||
+      (Boolean(ctx.skillState?.outputId) && (ctx.skillState?.fuelCharge ?? 0) >= 1);
+    return Boolean(pickSmeltable(counts, args?.item) && hasFuel);
   },
 
   start(ctx, args) {
@@ -130,28 +147,54 @@ export default defineSkill({
       scanOrigin: floorPos(ctx.bot.location),
       scanCursor: 0,
       furnacePos: null,
+      approachPos: null,
+      approachChecked: false,
       lastNavTick: -999,
       navStartTick: ctx.tick
     };
   },
 
+  resume(ctx) {
+    const s = ctx.skillState;
+    if (!s) return;
+    s.lastNavTick = -999;
+    s.navStartTick = ctx.tick;
+    s.approachPos = null;
+    s.approachChecked = false;
+    if (
+      s.phase === "smelt" &&
+      s.furnacePos &&
+      isEntityValid(ctx.bot) &&
+      dist(ctx.bot.location, s.furnacePos) > WORKSTATION_RANGE
+    ) {
+      s.phase = "move";
+    }
+  },
+
   tick(ctx) {
+    if (!isEntityValid(ctx.bot)) return SkillResult.failed("bot_invalid");
     const s = ctx.skillState;
     if (!s.inputId || !s.outputId) return SkillResult.failed("no_smeltable_items");
 
     // Step 1: Locate furnace (check memory first, then incremental scan <= 20/tick)
     if (s.phase === "find_furnace") {
+      let checked = 0;
       if (ctx.memory?.furnacePos) {
+        if (ctx.budget?.canScan && !ctx.budget.canScan()) return SkillResult.running();
         const memBlock = getBlockSafe(ctx.dimension, ctx.memory.furnacePos);
+        checked++;
+        ctx.budget?.consumeScan?.(1);
         if (isFurnaceBlock(memBlock)) {
           s.furnacePos = floorPos(ctx.memory.furnacePos);
+          s.approachPos = null;
+          s.approachChecked = false;
           s.navStartTick = ctx.tick;
           s.phase = "move";
           return SkillResult.running();
         }
+        ctx.memory.furnacePos = null;
       }
 
-      let checked = 0;
       while (s.scanCursor < FURNACE_OFFSETS.length && checked < MAX_BLOCKS_PER_TICK) {
         if (ctx.budget?.canScan && !ctx.budget.canScan()) break;
         const off = FURNACE_OFFSETS[s.scanCursor++];
@@ -166,6 +209,9 @@ export default defineSkill({
         const block = getBlockSafe(ctx.dimension, pos);
         if (isFurnaceBlock(block)) {
           s.furnacePos = pos;
+          s.approachPos = null;
+          s.approachChecked = false;
+          if (ctx.memory) ctx.memory.furnacePos = { ...pos };
           s.navStartTick = ctx.tick;
           s.phase = "move";
           return SkillResult.running();
@@ -179,6 +225,9 @@ export default defineSkill({
     // Verify furnace still exists
     const furnaceBlock = getBlockSafe(ctx.dimension, s.furnacePos);
     if (!isFurnaceBlock(furnaceBlock)) {
+      if (ctx.memory && sameBlockPos(ctx.memory.furnacePos, s.furnacePos)) {
+        ctx.memory.furnacePos = null;
+      }
       stopMoving(ctx);
       return s.smelted > 0
         ? SkillResult.success(`smelted_${s.smelted}_${s.outputId}`)
@@ -194,13 +243,19 @@ export default defineSkill({
         return SkillResult.running();
       }
 
+      if (!s.approachChecked) {
+        if (ctx.budget?.canScan && !ctx.budget.canScan()) return SkillResult.running();
+        s.approachPos = findAdjacentStandablePos(ctx, s.furnacePos, 18);
+        s.approachChecked = true;
+      }
+
       if (ctx.tick - s.navStartTick > NAV_TIMEOUT_TICKS) {
         stopMoving(ctx);
         return SkillResult.failed("nav_timeout");
       }
 
       if (ctx.tick - s.lastNavTick >= 15) {
-        navigateTo(ctx, s.furnacePos, 1.0);
+        navigateTo(ctx, s.approachPos ?? s.furnacePos, 1.0);
         s.lastNavTick = ctx.tick;
       }
       return SkillResult.running();
@@ -214,7 +269,19 @@ export default defineSkill({
 
       s.inProgress = false;
       const added = giveOrAddItem(ctx.bot, s.outputId, 1);
-      if (!added) return SkillResult.failed("inventory_full");
+      if (!added) {
+        try {
+          ctx.dimension.spawnItem(new ItemStack(s.outputId, 1), {
+            x: ctx.bot.location.x,
+            y: ctx.bot.location.y + 0.5,
+            z: ctx.bot.location.z
+          });
+        } catch {
+          return s.smelted > 0
+            ? SkillResult.success(`smelted_${s.smelted}_${s.outputId}`)
+            : SkillResult.failed("inventory_full");
+        }
+      }
 
       s.smelted++;
       if (s.smelted >= s.targetCount) {

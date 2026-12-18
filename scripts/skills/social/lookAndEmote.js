@@ -1,17 +1,8 @@
 import { world } from "@minecraft/server";
 import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js";
-import { lookAtEntity, stopMoving } from "../../core/primitives.js";
+import { dist, isEntityValid, lookAtEntity, stopMoving } from "../../core/primitives.js";
 
-function isEntityValid(entity) {
-  if (!entity) return false;
-  try {
-    if (typeof entity.isValid === "function") return entity.isValid();
-    if (typeof entity.isValid === "boolean") return entity.isValid;
-    return Boolean(entity.location);
-  } catch {
-    return false;
-  }
-}
+const SAFE_WAVE_MIN_DIST = 3.5;
 
 function findTarget(dimension, targetName) {
   if (!targetName) return null;
@@ -46,9 +37,10 @@ export default defineSkill({
   category: "social",
   priority: SkillPriority.SOCIAL,
   interruptible: true,
-  description: "Faces a target, crouches twice as a friendly greeting, and waves with an arm swing.",
+  description: "Faces a target, crouches twice as a friendly greeting, and waves safely without hitting nearby players.",
 
   canRun(ctx, args) {
+    if (!isEntityValid(ctx.bot)) return false;
     const name = args?.targetName ?? ctx.sensors?.nearestPlayer?.name ?? ctx.memory?.ownerName;
     return Boolean(name && findTarget(ctx.dimension, name));
   },
@@ -63,6 +55,7 @@ export default defineSkill({
   },
 
   tick(ctx) {
+    if (!isEntityValid(ctx.bot)) return SkillResult.failed("bot_invalid");
     const s = ctx.skillState;
     if (!s.targetName) return SkillResult.failed("no_target_name");
 
@@ -74,20 +67,28 @@ export default defineSkill({
 
     lookAtEntity(ctx, target);
     const elapsed = ctx.tick - s.startTick;
+    const targetDist = dist(ctx.bot.location, target.location);
 
-    // Two brief friendly crouches
-    if ((elapsed >= 4 && elapsed < 10) || (elapsed >= 16 && elapsed < 22)) {
+    // Two brief friendly crouches (plus a safe 3rd crouch when standing within melee reach)
+    const closeThirdCrouch = targetDist <= SAFE_WAVE_MIN_DIST && elapsed >= 25 && elapsed < 29;
+    if (
+      (elapsed >= 4 && elapsed < 10) ||
+      (elapsed >= 16 && elapsed < 22) ||
+      closeThirdCrouch
+    ) {
       setSneakingSafe(ctx.bot, true);
     } else {
       setSneakingSafe(ctx.bot, false);
     }
 
-    // Friendly arm swing after crouching twice
+    // Only swing arm if safely out of melee reach (> 3.5 blocks)
     if (elapsed >= 26 && !s.swung) {
       s.swung = true;
-      try {
-        ctx.bot.attack();
-      } catch {}
+      if (targetDist > SAFE_WAVE_MIN_DIST) {
+        try {
+          ctx.bot.attack();
+        } catch {}
+      }
     }
 
     if (elapsed >= 30) {

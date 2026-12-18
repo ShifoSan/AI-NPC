@@ -1,11 +1,15 @@
+import { ItemStack } from "@minecraft/server";
 import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js";
 import {
   consumeItems,
   dist,
+  findAdjacentStandablePos,
   floorPos,
   getBlockSafe,
+  getContainer,
   getInventoryCounts,
   giveOrAddItem,
+  isEntityValid,
   lookAtPos,
   navigateTo,
   stopMoving
@@ -269,7 +273,7 @@ const ALIASES = {
   torches: "torch"
 };
 
-const SCAN_RADIUS = 12;
+const SCAN_RADIUS = 8;
 const SCAN_Y_RANGE = 3;
 const MAX_BLOCKS_PER_TICK = 20;
 const WORKSTATION_RANGE = 4;
@@ -280,6 +284,13 @@ function resolveRecipeKey(rawItem) {
   const clean = rawItem.trim().toLowerCase().replace(/^minecraft:/, "");
   const key = ALIASES[clean] ?? clean;
   return RECIPES[key] ? key : null;
+}
+
+function sameBlockPos(a, b) {
+  if (!a || !b) return false;
+  const fa = floorPos(a);
+  const fb = floorPos(b);
+  return fa.x === fb.x && fa.y === fb.y && fa.z === fb.z;
 }
 
 function countGroup(counts, ids) {
@@ -294,6 +305,52 @@ function hasIngredients(counts, ingredients) {
     if (have < req.count) return false;
   }
   return true;
+}
+
+function hasSpaceForCraftOutput(bot, recipe) {
+  const container = getContainer(bot);
+  if (!container) return false;
+
+  let emptySlots = 0;
+  let outputRoom = 0;
+  const slotItems = [];
+
+  for (let i = 0; i < container.size; i++) {
+    const item = container.getItem(i);
+    if (!item) {
+      emptySlots++;
+      continue;
+    }
+    slotItems.push({ typeId: item.typeId, amount: item.amount });
+    if (item.typeId === recipe.output) {
+      const maxAmt = typeof item.maxAmount === "number" ? item.maxAmount : 64;
+      if (item.amount < maxAmt) {
+        outputRoom += maxAmt - item.amount;
+      }
+    }
+  }
+
+  if (emptySlots >= 1) return true;
+  if (outputRoom >= recipe.outputCount) return true;
+
+  // Check if consuming ingredients completely empties at least one slot
+  for (const req of recipe.ingredients) {
+    let remaining = req.count;
+    const ids = req.anyOf ? req.anyOf : [req.id];
+    for (const id of ids) {
+      if (remaining <= 0) break;
+      for (const slot of slotItems) {
+        if (remaining <= 0) break;
+        if (slot.typeId !== id || slot.amount <= 0) continue;
+        const take = Math.min(slot.amount, remaining);
+        slot.amount -= take;
+        remaining -= take;
+        if (slot.amount === 0) return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 function consumeIngredient(bot, req) {
@@ -337,17 +394,21 @@ function tryPlaceCraftingTable(ctx) {
     { x: base.x, y: base.y, z: base.z + 1 },
     { x: base.x, y: base.y, z: base.z - 1 }
   ];
+  let checks = 0;
   for (const pos of candidates) {
     const target = getBlockSafe(ctx.dimension, pos);
     const below = getBlockSafe(ctx.dimension, { x: pos.x, y: pos.y - 1, z: pos.z });
+    checks += 2;
     if (!target || !below) continue;
     if (target.isAir && !below.isAir && !below.isLiquid) {
       try {
         target.setType("minecraft:crafting_table");
+        ctx.budget?.consumeScan?.(checks);
         return pos;
       } catch {}
     }
   }
+  if (checks > 0) ctx.budget?.consumeScan?.(checks);
   return null;
 }
 
@@ -359,6 +420,7 @@ export default defineSkill({
   description: "Crafts tools, armor, workstations, and essentials near a crafting table.",
 
   canRun(ctx, args) {
+    if (!isEntityValid(ctx.bot)) return false;
     const key = resolveRecipeKey(args?.item);
     if (!key) return false;
     const { counts } = getInventoryCounts(ctx.bot);
@@ -375,12 +437,24 @@ export default defineSkill({
       scanOrigin: floorPos(ctx.bot.location),
       scanCursor: 0,
       tablePos: null,
+      approachPos: null,
+      approachChecked: false,
       lastNavTick: -999,
       navStartTick: ctx.tick
     };
   },
 
+  resume(ctx) {
+    const s = ctx.skillState;
+    if (!s) return;
+    s.lastNavTick = -999;
+    s.navStartTick = ctx.tick;
+    s.approachPos = null;
+    s.approachChecked = false;
+  },
+
   tick(ctx) {
+    if (!isEntityValid(ctx.bot)) return SkillResult.failed("bot_invalid");
     const s = ctx.skillState;
     const recipe = s.recipeKey ? RECIPES[s.recipeKey] : null;
     if (!recipe) return SkillResult.failed("unknown_recipe");
@@ -397,6 +471,22 @@ export default defineSkill({
     // Incremental scan for nearby crafting_table (<= 20 blocks/tick)
     if (s.phase === "scan_table") {
       let checked = 0;
+      if (ctx.memory?.tablePos) {
+        if (ctx.budget?.canScan && !ctx.budget.canScan()) return SkillResult.running();
+        const memBlock = getBlockSafe(ctx.dimension, ctx.memory.tablePos);
+        checked++;
+        ctx.budget?.consumeScan?.(1);
+        if (memBlock?.typeId === "minecraft:crafting_table") {
+          s.tablePos = floorPos(ctx.memory.tablePos);
+          s.approachPos = null;
+          s.approachChecked = false;
+          s.navStartTick = ctx.tick;
+          s.phase = "move_to_table";
+          return SkillResult.running();
+        }
+        ctx.memory.tablePos = null;
+      }
+
       while (s.scanCursor < TABLE_OFFSETS.length && checked < MAX_BLOCKS_PER_TICK) {
         if (ctx.budget?.canScan && !ctx.budget.canScan()) break;
         const off = TABLE_OFFSETS[s.scanCursor++];
@@ -411,13 +501,22 @@ export default defineSkill({
         const block = getBlockSafe(ctx.dimension, pos);
         if (block?.typeId === "minecraft:crafting_table") {
           s.tablePos = pos;
+          s.approachPos = null;
+          s.approachChecked = false;
+          if (ctx.memory) ctx.memory.tablePos = { ...pos };
           s.navStartTick = ctx.tick;
           s.phase = "move_to_table";
           return SkillResult.running();
         }
       }
 
-      if (s.scanCursor < TABLE_OFFSETS.length) return SkillResult.running();
+      if (s.scanCursor < TABLE_OFFSETS.length || checked > 0) {
+        return SkillResult.running();
+      }
+
+      if (ctx.budget?.canScan && !ctx.budget.canScan()) {
+        return SkillResult.running();
+      }
 
       // No crafting table nearby: use inventory table or craft one from planks
       const inv = getInventoryCounts(ctx.bot).counts;
@@ -433,14 +532,26 @@ export default defineSkill({
         if (!consumeIngredient(ctx.bot, { anyOf: PLANKS_IDS, count: 4 })) {
           return SkillResult.failed("no_crafting_table");
         }
-        giveOrAddItem(ctx.bot, "minecraft:crafting_table", 1);
+        if (!giveOrAddItem(ctx.bot, "minecraft:crafting_table", 1)) {
+          try {
+            ctx.dimension.spawnItem(new ItemStack("minecraft:crafting_table", 1), {
+              x: ctx.bot.location.x,
+              y: ctx.bot.location.y + 0.5,
+              z: ctx.bot.location.z
+            });
+          } catch {}
+          return SkillResult.failed("cannot_place_table");
+        }
       }
 
       const placed = tryPlaceCraftingTable(ctx);
-      if (placed) {
-        consumeItems(ctx.bot, "minecraft:crafting_table", 1);
-        s.tablePos = placed;
+      if (!placed) {
+        return SkillResult.failed("cannot_place_table");
       }
+
+      consumeItems(ctx.bot, "minecraft:crafting_table", 1);
+      s.tablePos = placed;
+      if (ctx.memory) ctx.memory.tablePos = { ...placed };
       s.phase = "craft";
       return SkillResult.running();
     }
@@ -448,6 +559,10 @@ export default defineSkill({
     if (s.phase === "move_to_table") {
       const tableBlock = getBlockSafe(ctx.dimension, s.tablePos);
       if (tableBlock?.typeId !== "minecraft:crafting_table") {
+        if (ctx.memory && sameBlockPos(ctx.memory.tablePos, s.tablePos)) {
+          ctx.memory.tablePos = null;
+        }
+        stopMoving(ctx);
         return SkillResult.failed("table_missing");
       }
 
@@ -459,13 +574,19 @@ export default defineSkill({
         return SkillResult.running();
       }
 
+      if (!s.approachChecked) {
+        if (ctx.budget?.canScan && !ctx.budget.canScan()) return SkillResult.running();
+        s.approachPos = findAdjacentStandablePos(ctx, s.tablePos, 18);
+        s.approachChecked = true;
+      }
+
       if (ctx.tick - s.navStartTick > NAV_TIMEOUT_TICKS) {
         stopMoving(ctx);
         return SkillResult.failed("nav_timeout");
       }
 
       if (ctx.tick - s.lastNavTick >= 15) {
-        navigateTo(ctx, s.tablePos, 1.0);
+        navigateTo(ctx, s.approachPos ?? s.tablePos, 1.0);
         s.lastNavTick = ctx.tick;
       }
       return SkillResult.running();
@@ -480,6 +601,12 @@ export default defineSkill({
         : SkillResult.failed("missing_ingredients");
     }
 
+    if (!hasSpaceForCraftOutput(ctx.bot, recipe)) {
+      return s.crafted > 0
+        ? SkillResult.success(`crafted_${s.crafted * recipe.outputCount}_${s.recipeKey}`)
+        : SkillResult.failed("inventory_full");
+    }
+
     for (const req of recipe.ingredients) {
       if (!consumeIngredient(ctx.bot, req)) {
         return s.crafted > 0
@@ -489,7 +616,19 @@ export default defineSkill({
     }
 
     const added = giveOrAddItem(ctx.bot, recipe.output, recipe.outputCount);
-    if (!added) return SkillResult.failed("inventory_full");
+    if (!added) {
+      try {
+        ctx.dimension.spawnItem(new ItemStack(recipe.output, recipe.outputCount), {
+          x: ctx.bot.location.x,
+          y: ctx.bot.location.y + 0.5,
+          z: ctx.bot.location.z
+        });
+      } catch {
+        return s.crafted > 0
+          ? SkillResult.success(`crafted_${s.crafted * recipe.outputCount}_${s.recipeKey}`)
+          : SkillResult.failed("inventory_full");
+      }
+    }
 
     s.crafted++;
     if (s.crafted >= s.targetCrafts) {

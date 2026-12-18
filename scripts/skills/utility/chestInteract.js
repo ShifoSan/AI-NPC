@@ -2,16 +2,18 @@ import { ItemStack } from "@minecraft/server";
 import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js";
 import {
   dist,
+  findAdjacentStandablePos,
   floorPos,
   getBlockSafe,
   getContainer,
+  isEntityValid,
   lookAtPos,
   navigateTo,
   stopMoving
 } from "../../core/primitives.js";
 
-const SCAN_RADIUS = 16;
-const SCAN_Y_RANGE = 4;
+const SCAN_RADIUS = 10;
+const SCAN_Y_RANGE = 3;
 const MAX_BLOCKS_PER_TICK = 20;
 const INTERACT_RANGE = 3.5;
 const NAV_TIMEOUT_TICKS = 240;
@@ -75,6 +77,13 @@ function isChestBlock(block) {
   );
 }
 
+function sameBlockPos(a, b) {
+  if (!a || !b) return false;
+  const fa = floorPos(a);
+  const fb = floorPos(b);
+  return fa.x === fb.x && fa.y === fb.y && fa.z === fb.z;
+}
+
 function buildScanOffsets(radius, yRange) {
   const offsets = [];
   for (let dy = -yRange; dy <= yRange; dy++) {
@@ -97,7 +106,12 @@ function transferSlot(srcContainer, dstContainer, slotIndex, amount) {
   if (!item || amount <= 0) return 0;
 
   const take = Math.min(item.amount, amount);
-  const stack = new ItemStack(item.typeId, take);
+  const stack =
+    typeof item.clone === "function"
+      ? item.clone()
+      : new ItemStack(item.typeId, take);
+  stack.amount = take;
+
   const leftover = dstContainer.addItem(stack);
   const moved = take - (leftover?.amount ?? 0);
   if (moved <= 0) return 0;
@@ -171,6 +185,7 @@ export default defineSkill({
   description: "Deposits surplus items into or withdraws requested items from a home or nearby chest.",
 
   canRun(ctx, args) {
+    if (!isEntityValid(ctx.bot)) return false;
     const mode = args?.mode ?? "deposit";
     if (mode === "withdraw" && !args?.item) return false;
     return true;
@@ -184,6 +199,8 @@ export default defineSkill({
       count: args?.count ? Math.max(1, Number(args.count)) : null,
       phase: "find_chest",
       chestPos: null,
+      approachPos: null,
+      approachChecked: false,
       scanOrigin: floorPos(ctx.bot.location),
       scanCursor: 0,
       lastNavTick: -999,
@@ -191,7 +208,17 @@ export default defineSkill({
     };
   },
 
+  resume(ctx) {
+    const s = ctx.skillState;
+    if (!s) return;
+    s.lastNavTick = -999;
+    s.navStartTick = ctx.tick;
+    s.approachPos = null;
+    s.approachChecked = false;
+  },
+
   tick(ctx) {
+    if (!isEntityValid(ctx.bot)) return SkillResult.failed("bot_invalid");
     const s = ctx.skillState;
     if (s.mode === "withdraw" && !s.item) {
       return SkillResult.failed("no_item_specified");
@@ -199,17 +226,23 @@ export default defineSkill({
 
     // Step 1: Check memory.chestPos, then incremental scan <= 20 blocks/tick
     if (s.phase === "find_chest") {
+      let checked = 0;
       if (ctx.memory?.chestPos) {
+        if (ctx.budget?.canScan && !ctx.budget.canScan()) return SkillResult.running();
         const memBlock = getBlockSafe(ctx.dimension, ctx.memory.chestPos);
+        checked++;
+        ctx.budget?.consumeScan?.(1);
         if (isChestBlock(memBlock)) {
           s.chestPos = floorPos(ctx.memory.chestPos);
+          s.approachPos = null;
+          s.approachChecked = false;
           s.navStartTick = ctx.tick;
           s.phase = "move";
           return SkillResult.running();
         }
+        ctx.memory.chestPos = null;
       }
 
-      let checked = 0;
       while (s.scanCursor < CHEST_OFFSETS.length && checked < MAX_BLOCKS_PER_TICK) {
         if (ctx.budget?.canScan && !ctx.budget.canScan()) break;
         const off = CHEST_OFFSETS[s.scanCursor++];
@@ -224,6 +257,9 @@ export default defineSkill({
         const block = getBlockSafe(ctx.dimension, pos);
         if (isChestBlock(block)) {
           s.chestPos = pos;
+          s.approachPos = null;
+          s.approachChecked = false;
+          if (ctx.memory) ctx.memory.chestPos = { ...pos };
           s.navStartTick = ctx.tick;
           s.phase = "move";
           return SkillResult.running();
@@ -238,6 +274,9 @@ export default defineSkill({
     if (s.phase === "move") {
       const chestBlock = getBlockSafe(ctx.dimension, s.chestPos);
       if (!isChestBlock(chestBlock)) {
+        if (ctx.memory && sameBlockPos(ctx.memory.chestPos, s.chestPos)) {
+          ctx.memory.chestPos = null;
+        }
         stopMoving(ctx);
         return SkillResult.failed("chest_missing");
       }
@@ -249,13 +288,19 @@ export default defineSkill({
         return SkillResult.running();
       }
 
+      if (!s.approachChecked) {
+        if (ctx.budget?.canScan && !ctx.budget.canScan()) return SkillResult.running();
+        s.approachPos = findAdjacentStandablePos(ctx, s.chestPos, 18);
+        s.approachChecked = true;
+      }
+
       if (ctx.tick - s.navStartTick > NAV_TIMEOUT_TICKS) {
         stopMoving(ctx);
         return SkillResult.failed("nav_timeout");
       }
 
       if (ctx.tick - s.lastNavTick >= 15) {
-        navigateTo(ctx, s.chestPos, 1.0);
+        navigateTo(ctx, s.approachPos ?? s.chestPos, 1.0);
         s.lastNavTick = ctx.tick;
       }
       return SkillResult.running();
@@ -263,7 +308,12 @@ export default defineSkill({
 
     // Step 3: Access container and transfer
     const chestBlock = getBlockSafe(ctx.dimension, s.chestPos);
-    if (!isChestBlock(chestBlock)) return SkillResult.failed("chest_missing");
+    if (!isChestBlock(chestBlock)) {
+      if (ctx.memory && sameBlockPos(ctx.memory.chestPos, s.chestPos)) {
+        ctx.memory.chestPos = null;
+      }
+      return SkillResult.failed("chest_missing");
+    }
 
     const chestContainer = chestBlock.getComponent("minecraft:inventory")?.container ?? null;
     const botContainer = getContainer(ctx.bot);
