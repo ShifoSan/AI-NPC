@@ -10,7 +10,10 @@ import {
   floorPos,
   getBlockSafe,
   getHealth,
-  getInventoryCounts
+  getHunger,
+  getInventoryCounts,
+  isEntityAlive,
+  isEntityValid
 } from "./primitives.js";
 import { evaluateAutopilot } from "./autopilot.js";
 
@@ -19,6 +22,7 @@ const DEFAULT_MAX_SCAN_COST_PER_NPC = 24;
 const DEFAULT_SENSOR_REFRESH_TICKS = 10;
 const DEFAULT_DECISION_COOLDOWN_TICKS = 20;
 const DEFAULT_AUTOPILOT_BACKOFF_TICKS = 120;
+const DEFAULT_REFLEX_BACKOFF_TICKS = 20;
 const DEFAULT_DECISION_PENDING_TIMEOUT = 200;
 
 const HOSTILE_SCAN_RADIUS = 16;
@@ -87,28 +91,6 @@ function getCurrentTick(fallback = 0) {
     if (typeof system?.currentTick === "number") return system.currentTick;
   } catch {}
   return fallback;
-}
-
-function isEntityValid(entity) {
-  if (!entity) return false;
-  try {
-    if (typeof entity.isValid === "function") return entity.isValid();
-    if (typeof entity.isValid === "boolean") return entity.isValid;
-    return Boolean(entity.location);
-  } catch {
-    return false;
-  }
-}
-
-function isEntityAlive(entity) {
-  if (!isEntityValid(entity)) return false;
-  try {
-    const hp = entity.getComponent?.("minecraft:health");
-    if (hp && hp.currentValue <= 0) return false;
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function isLavaBlock(block) {
@@ -282,6 +264,10 @@ export function refreshSensors(ctx, { excludeEntityIds = null } = {}) {
   const health = getHealth(bot);
   sensors.hp = health.current;
   sensors.maxHp = health.max;
+
+  const hunger = getHunger(bot);
+  sensors.hunger = hunger.current;
+  sensors.maxHunger = hunger.max;
 
   if (sensors.updatedTick > 0 && health.current < prevHp) {
     sensors.lastDamagedTick = tick;
@@ -469,6 +455,7 @@ export class SkillRunner {
     sensorRefreshInterval = DEFAULT_SENSOR_REFRESH_TICKS,
     decisionCooldownTicks = DEFAULT_DECISION_COOLDOWN_TICKS,
     autopilotFailureBackoffTicks = DEFAULT_AUTOPILOT_BACKOFF_TICKS,
+    reflexFailureBackoffTicks = DEFAULT_REFLEX_BACKOFF_TICKS,
     decisionPendingTimeoutTicks = DEFAULT_DECISION_PENDING_TIMEOUT,
     autopilot = evaluateAutopilot,
     onSkillFinished = null,
@@ -478,6 +465,7 @@ export class SkillRunner {
     this._sensorRefreshInterval = Math.max(1, Math.floor(sensorRefreshInterval));
     this._decisionCooldownTicks = Math.max(1, Math.floor(decisionCooldownTicks));
     this._autopilotBackoffTicks = Math.max(0, Math.floor(autopilotFailureBackoffTicks));
+    this._reflexBackoffTicks = Math.max(0, Math.floor(reflexFailureBackoffTicks));
     this._decisionPendingTimeout = Math.max(1, Math.floor(decisionPendingTimeoutTicks));
     this._autopilot = typeof autopilot === "function" ? autopilot : null;
     this._onSkillFinished = typeof onSkillFinished === "function" ? onSkillFinished : null;
@@ -486,8 +474,11 @@ export class SkillRunner {
     this._skills = new Map();
     this._reflexes = new Map();
     this._reflexesSorted = [];
+    this._passiveReflexes = new Map();
+    this._passiveReflexesSorted = [];
     this._npcStates = new Map();
     this._botEntityIds = new Set();
+    this._nextSensorOffset = 0;
 
     for (const def of reflexes) {
       this.register(def, true);
@@ -503,10 +494,27 @@ export class SkillRunner {
     }
 
     if (forceReflex || def.isReflex) {
-      this._reflexes.set(def.id, def);
-      this._reflexesSorted = Array.from(this._reflexes.values()).sort(
-        (a, b) => (b.priority ?? 0) - (a.priority ?? 0)
-      );
+      if (def.passive) {
+        if (this._reflexes.delete(def.id)) {
+          this._reflexesSorted = Array.from(this._reflexes.values()).sort(
+            (a, b) => (b.priority ?? 0) - (a.priority ?? 0)
+          );
+        }
+        this._passiveReflexes.set(def.id, def);
+        this._passiveReflexesSorted = Array.from(this._passiveReflexes.values()).sort(
+          (a, b) => (b.priority ?? 0) - (a.priority ?? 0)
+        );
+      } else {
+        if (this._passiveReflexes.delete(def.id)) {
+          this._passiveReflexesSorted = Array.from(this._passiveReflexes.values()).sort(
+            (a, b) => (b.priority ?? 0) - (a.priority ?? 0)
+          );
+        }
+        this._reflexes.set(def.id, def);
+        this._reflexesSorted = Array.from(this._reflexes.values()).sort(
+          (a, b) => (b.priority ?? 0) - (a.priority ?? 0)
+        );
+      }
     } else {
       this._skills.set(def.id, def);
     }
@@ -521,11 +529,20 @@ export class SkillRunner {
   }
 
   getSkill(skillId) {
-    return this._skills.get(skillId) ?? this._reflexes.get(skillId) ?? null;
+    return (
+      this._skills.get(skillId) ??
+      this._reflexes.get(skillId) ??
+      this._passiveReflexes.get(skillId) ??
+      null
+    );
   }
 
   hasSkill(skillId) {
-    return this._skills.has(skillId) || this._reflexes.has(skillId);
+    return (
+      this._skills.has(skillId) ||
+      this._reflexes.has(skillId) ||
+      this._passiveReflexes.has(skillId)
+    );
   }
 
   listSkills() {
@@ -536,9 +553,15 @@ export class SkillRunner {
     return this._reflexesSorted.slice();
   }
 
+  listPassiveReflexes() {
+    return this._passiveReflexesSorted.slice();
+  }
+
   _getOrCreateState(npcId) {
     let state = this._npcStates.get(npcId);
     if (!state) {
+      const sensorOffset = this._nextSensorOffset % this._sensorRefreshInterval;
+      this._nextSensorOffset += 1;
       state = {
         activeSkill: null,
         activeArgs: {},
@@ -546,11 +569,14 @@ export class SkillRunner {
         suspendedSkill: null,
         suspendedArgs: {},
         suspendedSource: null,
+        suspendedSkillState: null,
         sensorsInitialized: false,
+        sensorOffset,
         lastDecisionTick: -9999,
         decisionPending: false,
         decisionPendingSince: -9999,
         autopilotBackoff: new Map(),
+        reflexBackoff: new Map(),
         botEntityId: null,
         lastCtx: null
       };
@@ -565,6 +591,7 @@ export class SkillRunner {
     state.suspendedSkill = null;
     state.suspendedArgs = {};
     state.suspendedSource = null;
+    state.suspendedSkillState = null;
   }
 
   registerNpc(ctx) {
@@ -606,6 +633,11 @@ export class SkillRunner {
         : npcIdOrCtx;
     if (!ctx) return;
     if (!ctx.sensors) ctx.sensors = createEmptySensors();
+    if (isEntityValid(ctx.bot)) {
+      const health = getHealth(ctx.bot);
+      ctx.sensors.hp = health.current;
+      ctx.sensors.maxHp = health.max;
+    }
     ctx.sensors.lastDamagedTick = tick;
     if (attacker && attacker.id !== ctx.bot?.id) {
       ctx.sensors.lastAttacker = attacker;
@@ -671,6 +703,70 @@ export class SkillRunner {
     }
   }
 
+  _resumeSuspendedSkill(
+    ctx,
+    state,
+    suspendedSkill,
+    suspendedArgs = {},
+    suspendedSource = "resumed",
+    savedSkillState = null
+  ) {
+    if (state.activeSkill) {
+      this._stopActive(ctx, state);
+    }
+
+    const normalizedArgs =
+      suspendedArgs && typeof suspendedArgs === "object" ? suspendedArgs : {};
+    const hasSavedState = Boolean(
+      savedSkillState &&
+        typeof savedSkillState === "object" &&
+        Object.keys(savedSkillState).length > 0
+    );
+
+    ctx.skillState =
+      savedSkillState && typeof savedSkillState === "object" ? savedSkillState : {};
+
+    if (hasSavedState) {
+      if (Object.prototype.hasOwnProperty.call(ctx.skillState, "lastNavTick")) {
+        ctx.skillState.lastNavTick = -999;
+      }
+      if (Object.prototype.hasOwnProperty.call(ctx.skillState, "lastProgressTick")) {
+        ctx.skillState.lastProgressTick = ctx.tick;
+      }
+      if (Object.prototype.hasOwnProperty.call(ctx.skillState, "navStartTick")) {
+        ctx.skillState.navStartTick = ctx.tick;
+      }
+      if (Object.prototype.hasOwnProperty.call(ctx.skillState, "breakingPos")) {
+        ctx.skillState.breakingPos = null;
+      }
+      if (Object.prototype.hasOwnProperty.call(ctx.skillState, "breakStartTick")) {
+        ctx.skillState.breakStartTick = ctx.tick;
+      }
+    }
+
+    ctx.args = normalizedArgs;
+    ctx.activeSkill = suspendedSkill;
+
+    state.activeSkill = suspendedSkill;
+    state.activeArgs = normalizedArgs;
+    state.activeSource = suspendedSource ?? "resumed";
+    state.decisionPending = false;
+
+    try {
+      if (hasSavedState) {
+        if (typeof suspendedSkill.resume === "function") {
+          suspendedSkill.resume(ctx, normalizedArgs);
+        }
+      } else {
+        suspendedSkill.start?.(ctx, normalizedArgs);
+      }
+      return true;
+    } catch {
+      this._stopActive(ctx, state);
+      return false;
+    }
+  }
+
   startSkill(ctx, skillId, args = {}, options = {}) {
     if (!ctx?.id) return { started: false, reason: "invalid_ctx" };
     const skill = this.getSkill(skillId);
@@ -680,11 +776,19 @@ export class SkillRunner {
     const state = this._getOrCreateState(ctx.id);
     const active = state.activeSkill;
     const force = Boolean(options.force);
+    const respectCritical = Boolean(options.respectCriticalReflex);
 
-    if (active && !force) {
-      if (active.isReflex && active.priority >= SkillPriority.REFLEX_CRITICAL) {
+    if (
+      active &&
+      (active.isReflex || this._reflexes.has(active.id)) &&
+      (active.priority ?? 0) >= SkillPriority.REFLEX_CRITICAL
+    ) {
+      if (!force || respectCritical) {
         return { started: false, reason: "critical_reflex_active" };
       }
+    }
+
+    if (active && !force) {
       if (!active.interruptible && (skill.priority ?? 0) < SkillPriority.REFLEX_CRITICAL) {
         return { started: false, reason: "active_skill_uninterruptible" };
       }
@@ -704,7 +808,11 @@ export class SkillRunner {
       }
     }
 
-    const isReflexSkill = Boolean(skill.isReflex || this._reflexes.has(skill.id));
+    const isReflexSkill = Boolean(
+      skill.isReflex ||
+        this._reflexes.has(skill.id) ||
+        this._passiveReflexes.has(skill.id)
+    );
     if (!isReflexSkill) {
       this._clearSuspended(state);
     }
@@ -732,17 +840,76 @@ export class SkillRunner {
     const state = this._getOrCreateState(ctx.id);
     const tick = typeof ctx.tick === "number" ? ctx.tick : getCurrentTick();
 
-    if (
-      force ||
-      !state.sensorsInitialized ||
-      !ctx.sensors ||
-      tick - ctx.sensors.updatedTick >= this._sensorRefreshInterval
-    ) {
+    let shouldRefresh = force || !state.sensorsInitialized || !ctx.sensors;
+    if (!shouldRefresh) {
+      const elapsed = tick - ctx.sensors.updatedTick;
+      const interval = this._sensorRefreshInterval;
+      const offset = state.sensorOffset ?? 0;
+      shouldRefresh =
+        elapsed >= interval &&
+        ((tick + offset) % interval === 0 || elapsed >= interval + offset);
+    }
+
+    if (shouldRefresh) {
       refreshSensors(ctx, { excludeEntityIds: this._botEntityIds });
       state.sensorsInitialized = true;
     }
 
     return ctx.sensors;
+  }
+
+  _isReflexBlocked(state, reflexId, tick) {
+    const until = state.reflexBackoff.get(reflexId);
+    if (until === undefined) return false;
+    if (tick >= until) {
+      state.reflexBackoff.delete(reflexId);
+      return false;
+    }
+    return true;
+  }
+
+  _runPassiveReflexes(ctx, state) {
+    if (this._passiveReflexesSorted.length === 0) return;
+
+    for (const passive of this._passiveReflexesSorted) {
+      if (this._isReflexBlocked(state, passive.id, ctx.tick)) {
+        continue;
+      }
+
+      const prevSkillState = ctx.skillState;
+      const prevArgs = ctx.args;
+      try {
+        let shouldRun = false;
+        try {
+          shouldRun = Boolean(passive.canRun?.(ctx, {}));
+        } catch {
+          shouldRun = false;
+        }
+        if (!shouldRun) continue;
+
+        ctx.skillState = {};
+        ctx.args = {};
+
+        let result = null;
+        try {
+          passive.start?.(ctx, {});
+          result = passive.tick(ctx, {});
+        } catch {
+          result = SkillResult.failed("skill_exception");
+        }
+
+        if (
+          result &&
+          result.status === SkillStatus.FAILED &&
+          this._reflexBackoffTicks > 0
+        ) {
+          state.reflexBackoff.set(passive.id, ctx.tick + this._reflexBackoffTicks);
+        }
+      } finally {
+        ctx.skillState = prevSkillState;
+        ctx.args = prevArgs;
+      }
+    }
   }
 
   _canReflexPreempt(active, reflex) {
@@ -768,6 +935,9 @@ export class SkillRunner {
       if (!this._canReflexPreempt(active, reflex)) {
         continue;
       }
+      if (this._isReflexBlocked(state, reflex.id, ctx.tick)) {
+        continue;
+      }
 
       let shouldRun = false;
       try {
@@ -777,10 +947,20 @@ export class SkillRunner {
       }
 
       if (shouldRun) {
-        if (active && !active.isReflex && (reflex.isReflex || this._reflexes.has(reflex.id))) {
+        const isPreemptingNonReflex = Boolean(
+          active && !active.isReflex && (reflex.isReflex || this._reflexes.has(reflex.id))
+        );
+        if (
+          reflex.id === "emergencyFlee" &&
+          ((isPreemptingNonReflex && active.category === "combat") ||
+            state.suspendedSkill?.category === "combat")
+        ) {
+          this._clearSuspended(state);
+        } else if (isPreemptingNonReflex) {
           state.suspendedSkill = active;
           state.suspendedArgs = state.activeArgs ?? {};
           state.suspendedSource = state.activeSource ?? null;
+          state.suspendedSkillState = ctx.skillState ?? {};
         }
         return this._activateSkill(ctx, state, reflex, {}, "reflex");
       }
@@ -806,7 +986,7 @@ export class SkillRunner {
     const rejected = new Set();
 
     // Allow falling through to lower-priority autopilot rules if a rule cannot run
-    for (let attempt = 0; attempt < 4; attempt++) {
+    for (let attempt = 0; attempt < 5; attempt++) {
       let proposal = null;
       try {
         proposal = this._autopilot(ctx, {
@@ -889,8 +1069,11 @@ export class SkillRunner {
       return SkillResult.failed("bot_invalid");
     }
 
-    // 1. Refresh sensors every 10 ticks
+    // 1. Refresh sensors (staggered every 10 ticks)
     this.refreshSensors(ctx, false);
+
+    // 1b. Run passive non-preempting reflexes (e.g. autoEquip)
+    this._runPassiveReflexes(ctx, state);
 
     // 2. Check reflexes highest-priority-first (may preempt active skill)
     this._checkReflexes(ctx, state);
@@ -921,14 +1104,20 @@ export class SkillRunner {
 
       this._stopActive(ctx, state);
 
-      if (
-        finishedResult.status === SkillStatus.FAILED &&
-        this._autopilotBackoffTicks > 0
-      ) {
-        state.autopilotBackoff.set(
-          finishedResult.skillId,
-          ctx.tick + this._autopilotBackoffTicks
-        );
+      if (finishedResult.status === SkillStatus.FAILED) {
+        if (finishedResult.isReflex) {
+          if (this._reflexBackoffTicks > 0) {
+            state.reflexBackoff.set(
+              finishedResult.skillId,
+              ctx.tick + this._reflexBackoffTicks
+            );
+          }
+        } else if (this._autopilotBackoffTicks > 0) {
+          state.autopilotBackoff.set(
+            finishedResult.skillId,
+            ctx.tick + this._autopilotBackoffTicks
+          );
+        }
       }
 
       if (this._onSkillFinished) {
@@ -942,22 +1131,33 @@ export class SkillRunner {
         const suspendedSkill = state.suspendedSkill;
         const suspendedArgs = state.suspendedArgs ?? {};
         const suspendedSource = state.suspendedSource ?? "resumed";
+        const savedSkillState = state.suspendedSkillState;
         this._clearSuspended(state);
 
         let runnable = true;
         if (typeof suspendedSkill.canRun === "function") {
+          const prevSkillState = ctx.skillState;
           try {
             ctx.args = suspendedArgs;
+            ctx.skillState = savedSkillState ?? {};
             runnable = Boolean(suspendedSkill.canRun(ctx, suspendedArgs));
           } catch {
             runnable = false;
           } finally {
             ctx.args = state.activeArgs ?? {};
+            ctx.skillState = prevSkillState;
           }
         }
 
         if (runnable) {
-          this._activateSkill(ctx, state, suspendedSkill, suspendedArgs, suspendedSource);
+          this._resumeSuspendedSkill(
+            ctx,
+            state,
+            suspendedSkill,
+            suspendedArgs,
+            suspendedSource,
+            savedSkillState
+          );
         }
       }
 
