@@ -1,11 +1,15 @@
 import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js";
 import {
   dist,
+  equipBestWeapon,
+  getBlockSafe,
+  isEntityAlive,
+  isEntityValid,
   lookAtEntity,
   lookAtPos,
   moveDirectTo,
   navigateTo,
-  selectItemMatching,
+  navigateToEntity,
   stopMoving
 } from "../../core/primitives.js";
 
@@ -15,9 +19,13 @@ const ATTACK_REACH = 3.0;
 const ATTACK_COOLDOWN_TICKS = 10;
 const NAV_REFRESH_TICKS = 8;
 const CHASE_TIMEOUT_TICKS = 200;
+const STALL_WINDOW_TICKS = 25;
+const STALL_MIN_MOVE = 0.4;
+const MAX_CHASE_STALLS = 3;
 const DROP_SEARCH_RADIUS = 8;
 const DROP_SPAWN_WAIT_TICKS = 6;
 const DROP_COLLECT_TIMEOUT_TICKS = 50;
+const MAX_DROP_CHECKS = 20;
 
 const FOOD_MOBS = new Set([
   "minecraft:cow",
@@ -26,31 +34,15 @@ const FOOD_MOBS = new Set([
   "minecraft:chicken"
 ]);
 
-const WEAPON_PRIORITY = Object.freeze([
-  "minecraft:netherite_sword",
-  "minecraft:diamond_sword",
-  "minecraft:netherite_axe",
-  "minecraft:iron_sword",
-  "minecraft:diamond_axe",
-  "minecraft:stone_sword",
-  "minecraft:iron_axe",
-  "minecraft:golden_sword",
-  "minecraft:wooden_sword",
-  "minecraft:stone_axe",
-  "minecraft:golden_axe",
-  "minecraft:wooden_axe"
+const DROP_HAZARD_IDS = new Set([
+  "minecraft:lava",
+  "minecraft:flowing_lava",
+  "minecraft:fire",
+  "minecraft:soul_fire",
+  "minecraft:campfire",
+  "minecraft:soul_campfire",
+  "minecraft:magma"
 ]);
-
-function isEntityValid(entity) {
-  if (!entity) return false;
-  try {
-    if (typeof entity.isValid === "function") return entity.isValid();
-    if (typeof entity.isValid === "boolean") return entity.isValid;
-    return Boolean(entity.location);
-  } catch {
-    return false;
-  }
-}
 
 function getEntityHealth(entity) {
   try {
@@ -59,20 +51,6 @@ function getEntityHealth(entity) {
   } catch {
     return null;
   }
-}
-
-function isEntityAlive(entity) {
-  if (!isEntityValid(entity)) return false;
-  const hp = getEntityHealth(entity);
-  return hp === null || hp > 0;
-}
-
-function equipBestWeapon(bot) {
-  for (const weaponId of WEAPON_PRIORITY) {
-    const slot = selectItemMatching(bot, (id) => id === weaponId);
-    if (slot !== -1) return slot;
-  }
-  return -1;
 }
 
 function findNearestFoodMob(ctx, ignoredIds) {
@@ -116,20 +94,22 @@ function findNearestDrop(ctx, anchorPos) {
   const botPos = ctx.bot.location;
   const origin = anchorPos ?? botPos;
 
-  let best = null;
-  let bestDist = Infinity;
+  const candidates = [];
+  const seen = new Set();
 
   const consider = (entity) => {
     if (!isEntityValid(entity)) return;
     if (entity.typeId !== "minecraft:item") return;
+    const key = entity.id ?? entity;
+    if (seen.has(key)) return;
+
     try {
-      const fromAnchor = dist(origin, entity.location);
-      const fromBot = dist(botPos, entity.location);
+      const loc = entity.location;
+      const fromAnchor = dist(origin, loc);
+      const fromBot = dist(botPos, loc);
       if (fromAnchor > DROP_SEARCH_RADIUS && fromBot > DROP_SEARCH_RADIUS) return;
-      if (fromBot < bestDist) {
-        best = entity;
-        bestDist = fromBot;
-      }
+      seen.add(key);
+      candidates.push({ entity, loc, dist: fromBot });
     } catch {}
   };
 
@@ -152,7 +132,32 @@ function findNearestDrop(ctx, anchorPos) {
     }
   } catch {}
 
-  return best;
+  if (candidates.length === 0) return null;
+
+  candidates.sort((a, b) => a.dist - b.dist);
+
+  let checks = 0;
+  for (const cand of candidates) {
+    if (checks + 2 > MAX_DROP_CHECKS) break;
+
+    const atDrop = getBlockSafe(ctx.dimension, cand.loc);
+    checks++;
+    if (atDrop && DROP_HAZARD_IDS.has(atDrop.typeId)) continue;
+
+    const belowDrop = getBlockSafe(ctx.dimension, {
+      x: cand.loc.x,
+      y: cand.loc.y - 0.5,
+      z: cand.loc.z
+    });
+    checks++;
+    if (belowDrop && DROP_HAZARD_IDS.has(belowDrop.typeId)) continue;
+
+    if (checks > 0) ctx.budget?.consumeScan?.(checks);
+    return cand.entity;
+  }
+
+  if (checks > 0) ctx.budget?.consumeScan?.(checks);
+  return null;
 }
 
 function setSprintingSafe(bot, value) {
@@ -177,10 +182,11 @@ export default defineSkill({
   start(ctx, args) {
     const params = args ?? ctx.args ?? {};
     const state = ctx.skillState;
+    const { slot } = equipBestWeapon(ctx.bot);
 
     state.targetCount = Math.max(1, Math.floor(Number(params.count ?? DEFAULT_KILL_COUNT)));
     state.killed = 0;
-    state.weaponSlot = equipBestWeapon(ctx.bot);
+    state.weaponSlot = slot;
     state.ignoredIds = new Set();
     state.phase = "search";
     state.target = null;
@@ -190,8 +196,27 @@ export default defineSkill({
     state.chaseStartTick = ctx.tick;
     state.lastAttackTick = -999;
     state.lastNavTick = -999;
+    state.lastProgressTick = ctx.tick;
+    try {
+      state.lastProgressPos = isEntityValid(ctx.bot) ? { ...ctx.bot.location } : null;
+    } catch {
+      state.lastProgressPos = null;
+    }
+    state.stallCount = 0;
     state.dropAnchor = null;
     state.collectStartTick = -999;
+  },
+
+  resume(ctx) {
+    const state = ctx.skillState;
+    state.lastNavTick = -999;
+    state.lastProgressTick = ctx.tick;
+    try {
+      state.lastProgressPos = isEntityValid(ctx?.bot) ? { ...ctx.bot.location } : null;
+    } catch {
+      state.lastProgressPos = null;
+    }
+    state.stallCount = 0;
   },
 
   tick(ctx) {
@@ -219,6 +244,9 @@ export default defineSkill({
       state.hadHit = false;
       state.chaseStartTick = ctx.tick;
       state.lastNavTick = -999;
+      state.lastProgressTick = ctx.tick;
+      state.lastProgressPos = { ...bot.location };
+      state.stallCount = 0;
       state.phase = "hunt";
     }
 
@@ -235,6 +263,7 @@ export default defineSkill({
           state.collectStartTick = ctx.tick;
           state.lastNavTick = -999;
           state.target = null;
+          state.targetId = null;
           state.phase = "collect";
           return SkillResult.running();
         }
@@ -242,18 +271,22 @@ export default defineSkill({
         // Vanished without engagement -> pick another mob
         if (state.targetId) state.ignoredIds.add(state.targetId);
         state.target = null;
+        state.targetId = null;
         state.phase = "search";
         return SkillResult.running();
       }
 
+      let botPos;
       let targetPos;
       let d;
       try {
+        botPos = bot.location;
         targetPos = target.location;
-        d = dist(bot.location, targetPos);
+        d = dist(botPos, targetPos);
       } catch {
         if (state.targetId) state.ignoredIds.add(state.targetId);
         state.target = null;
+        state.targetId = null;
         state.phase = "search";
         return SkillResult.running();
       }
@@ -261,6 +294,7 @@ export default defineSkill({
       if (d > SEARCH_RADIUS + 8 || ctx.tick - state.chaseStartTick > CHASE_TIMEOUT_TICKS) {
         if (state.targetId) state.ignoredIds.add(state.targetId);
         state.target = null;
+        state.targetId = null;
         state.phase = "search";
         return SkillResult.running();
       }
@@ -276,6 +310,11 @@ export default defineSkill({
       lookAtEntity(ctx, target);
 
       if (d <= ATTACK_REACH) {
+        state.stallCount = 0;
+        state.lastProgressTick = ctx.tick;
+        state.lastProgressPos = { ...botPos };
+        state.lastNavTick = -999;
+
         setSprintingSafe(bot, false);
         stopMoving(ctx);
 
@@ -300,24 +339,47 @@ export default defineSkill({
             state.collectStartTick = ctx.tick;
             state.lastNavTick = -999;
             state.target = null;
+            state.targetId = null;
             state.phase = "collect";
           }
         }
       } else {
         setSprintingSafe(bot, d > 4);
         if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
-          const nav = navigateTo(ctx, targetPos, 1.2);
-          if (!nav) {
-            moveDirectTo(ctx, targetPos, 1.2);
-          }
+          navigateToEntity(ctx, target, 1.0);
           state.lastNavTick = ctx.tick;
+        }
+
+        // Chase stall check across 25-tick windows
+        if (!state.lastProgressPos) {
+          state.lastProgressPos = { ...botPos };
+          state.lastProgressTick = ctx.tick;
+        } else if (ctx.tick - state.lastProgressTick >= STALL_WINDOW_TICKS) {
+          const moved = dist(botPos, state.lastProgressPos);
+          if (moved < STALL_MIN_MOVE) {
+            state.stallCount++;
+            if (state.stallCount >= MAX_CHASE_STALLS) {
+              if (state.targetId) state.ignoredIds.add(state.targetId);
+              state.target = null;
+              state.targetId = null;
+              state.stallCount = 0;
+              state.phase = "search";
+              setSprintingSafe(bot, false);
+              stopMoving(ctx);
+              return SkillResult.running();
+            }
+          } else {
+            state.stallCount = 0;
+          }
+          state.lastProgressTick = ctx.tick;
+          state.lastProgressPos = { ...botPos };
         }
       }
 
       return SkillResult.running();
     }
 
-    // Phase 3: Walk over drops near the kill site
+    // Phase 3: Walk over safe drops near the kill site
     if (state.phase === "collect") {
       setSprintingSafe(bot, false);
       const elapsed = ctx.tick - state.collectStartTick;
@@ -327,7 +389,12 @@ export default defineSkill({
         try {
           const dropPos = drop.location;
           lookAtPos(ctx, dropPos);
-          moveDirectTo(ctx, dropPos, 1.1);
+          if (dist(bot.location, dropPos) <= 2.5) {
+            moveDirectTo(ctx, dropPos, 1.0);
+          } else if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
+            navigateTo(ctx, dropPos, 1.0);
+            state.lastNavTick = ctx.tick;
+          }
         } catch {}
 
         if (elapsed < DROP_COLLECT_TIMEOUT_TICKS) {

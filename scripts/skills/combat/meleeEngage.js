@@ -2,10 +2,13 @@ import { world } from "@minecraft/server";
 import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js";
 import {
   dist,
+  equipBestWeapon,
+  hasLineOfSight,
+  isEntityAlive,
+  isEntityValid,
   lookAtEntity,
   moveDirectTo,
-  navigateTo,
-  selectItemMatching,
+  navigateToEntity,
   stopMoving
 } from "../../core/primitives.js";
 
@@ -17,32 +20,9 @@ const JUMP_COOLDOWN_TICKS = 14;
 const KILL_GRACE_TICKS = 40;
 const ATTACK_PACE_MIN = 10;
 const ATTACK_PACE_MAX = 12;
-
-const WEAPON_PRIORITY = Object.freeze([
-  "minecraft:netherite_sword",
-  "minecraft:diamond_sword",
-  "minecraft:netherite_axe",
-  "minecraft:iron_sword",
-  "minecraft:diamond_axe",
-  "minecraft:stone_sword",
-  "minecraft:iron_axe",
-  "minecraft:golden_sword",
-  "minecraft:wooden_sword",
-  "minecraft:stone_axe",
-  "minecraft:golden_axe",
-  "minecraft:wooden_axe"
-]);
-
-function isEntityValid(entity) {
-  if (!entity) return false;
-  try {
-    if (typeof entity.isValid === "function") return entity.isValid();
-    if (typeof entity.isValid === "boolean") return entity.isValid;
-    return Boolean(entity.location);
-  } catch {
-    return false;
-  }
-}
+const STALL_WINDOW_TICKS = 25;
+const STALL_MIN_PROGRESS = 0.4;
+const MAX_CHASE_STALLS = 3;
 
 function getEntityHealth(entity) {
   try {
@@ -51,20 +31,6 @@ function getEntityHealth(entity) {
   } catch {
     return null;
   }
-}
-
-function isEntityAlive(entity) {
-  if (!isEntityValid(entity)) return false;
-  const hp = getEntityHealth(entity);
-  return hp === null || hp > 0;
-}
-
-function equipBestWeapon(bot) {
-  for (const weaponId of WEAPON_PRIORITY) {
-    const slot = selectItemMatching(bot, (id) => id === weaponId);
-    if (slot !== -1) return { weaponId, slot };
-  }
-  return { weaponId: null, slot: -1 };
 }
 
 function sameDimension(ctx, entity) {
@@ -181,6 +147,35 @@ export default defineSkill({
     state.lastJumpTick = -999;
     state.hadHit = false;
     state.lastTargetHp = state.target ? getEntityHealth(state.target) : null;
+
+    let startPos = null;
+    let startDist = Infinity;
+    try {
+      if (isEntityValid(ctx.bot)) {
+        startPos = { ...ctx.bot.location };
+        if (isEntityValid(state.target)) {
+          startDist = dist(startPos, state.target.location);
+        }
+      }
+    } catch {}
+
+    state.lastProgressTick = ctx.tick;
+    state.lastProgressPos = startPos;
+    state.bestChaseDist = startDist;
+    state.stallCount = 0;
+  },
+
+  resume(ctx) {
+    const state = ctx.skillState;
+    state.lastNavTick = -999;
+    state.lastProgressTick = ctx.tick;
+    try {
+      state.lastProgressPos = isEntityValid(ctx?.bot) ? { ...ctx.bot.location } : null;
+    } catch {
+      state.lastProgressPos = null;
+    }
+    state.bestChaseDist = Infinity;
+    state.stallCount = 0;
   },
 
   tick(ctx) {
@@ -216,11 +211,13 @@ export default defineSkill({
       return SkillResult.failed("target_lost");
     }
 
-    let d;
+    let botPos;
     let targetPos;
+    let d;
     try {
+      botPos = bot.location;
       targetPos = target.location;
-      d = dist(bot.location, targetPos);
+      d = dist(botPos, targetPos);
     } catch {
       return SkillResult.failed("target_lost");
     }
@@ -239,20 +236,50 @@ export default defineSkill({
 
     const sinceAttack = ctx.tick - state.lastAttackTick;
     const sinceJump = ctx.tick - state.lastJumpTick;
+    const inReach = d <= ATTACK_REACH;
+    const hasLos = inReach ? hasLineOfSight(ctx, target, 8) : false;
 
-    if (d > ATTACK_REACH) {
+    if (!inReach || !hasLos) {
       setSprintingSafe(bot, d > 2.4);
 
       if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
-        const nav = navigateTo(ctx, targetPos, 1.2);
-        if (!nav) {
-          moveDirectTo(ctx, targetPos, 1.2);
-        }
+        navigateToEntity(ctx, target, 1.0);
         state.lastNavTick = ctx.tick;
       }
 
-      // Leap when closing into crit window
+      // Chase stall detection across 25-tick windows
+      if (!state.lastProgressPos) {
+        state.lastProgressPos = { ...botPos };
+        state.lastProgressTick = ctx.tick;
+        state.bestChaseDist = d;
+      } else if (ctx.tick - state.lastProgressTick >= STALL_WINDOW_TICKS) {
+        const moved = dist(botPos, state.lastProgressPos);
+        const closedDist = Number.isFinite(state.bestChaseDist) ? state.bestChaseDist - d : 0;
+
+        if (moved < STALL_MIN_PROGRESS && closedDist < STALL_MIN_PROGRESS) {
+          state.stallCount++;
+          if (state.stallCount >= MAX_CHASE_STALLS) {
+            setSprintingSafe(bot, false);
+            stopMoving(ctx);
+            return SkillResult.failed("target_unreachable");
+          }
+          if (tryJump(bot)) {
+            state.lastJumpTick = ctx.tick;
+          }
+        } else {
+          state.stallCount = 0;
+        }
+
+        state.lastProgressTick = ctx.tick;
+        state.lastProgressPos = { ...botPos };
+        if (d < state.bestChaseDist) {
+          state.bestChaseDist = d;
+        }
+      }
+
+      // Leap when closing into crit window (only when out of reach, not blocked by a wall)
       if (
+        !inReach &&
         d <= CRIT_APPROACH_DIST &&
         sinceJump >= JUMP_COOLDOWN_TICKS &&
         sinceAttack >= state.attackInterval - 4
@@ -265,7 +292,13 @@ export default defineSkill({
       return SkillResult.running();
     }
 
-    // Within melee reach
+    // Within melee reach with clear line of sight
+    state.stallCount = 0;
+    state.lastProgressTick = ctx.tick;
+    state.lastProgressPos = { ...botPos };
+    state.bestChaseDist = d;
+    state.lastNavTick = -999;
+
     if (d < 1.8) {
       setSprintingSafe(bot, false);
       stopMoving(ctx);
