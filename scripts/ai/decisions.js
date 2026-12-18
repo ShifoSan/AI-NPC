@@ -243,7 +243,7 @@ async function callDecisionsModel(model, input, questions, apiKey, timeoutSec) {
 
   const response = await requestWithTimeout(req, timeoutSec);
   if (!response) {
-    return { ok: false, status: 0, retryable: false, data: null };
+    return { ok: false, status: 0, retryable: true, data: null };
   }
 
   const status = response.status ?? 0;
@@ -312,7 +312,13 @@ export async function evaluateDecisions(stateOrCtx, skillMap, opts = {}) {
 
   if (!result.ok && result.retryable) {
     usedModel = FALLBACK_DECISION_MODEL;
-    result = await callDecisionsModel(usedModel, input, questions, apiKey, timeoutSec);
+    result = await callDecisionsModel(
+      usedModel,
+      input,
+      questions,
+      apiKey,
+      Math.min(timeoutSec, 4)
+    );
   }
 
   if (!result.ok || !result.data) return null;

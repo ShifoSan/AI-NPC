@@ -9,7 +9,7 @@ import {
 import * as gametest from "@minecraft/server-gametest";
 
 import { createEmptySensors, SkillStatus } from "./core/contracts.js";
-import { dist, floorPos, getBlockSafe } from "./core/primitives.js";
+import { dist, floorPos, getBlockSafe, isEntityValid } from "./core/primitives.js";
 import { SkillRunner, TickBudgetManager } from "./core/scheduler.js";
 import { evaluateAutopilot, findMissingToolCraft } from "./core/autopilot.js";
 
@@ -68,8 +68,24 @@ const SUMMARY_TRIGGER_COUNT = 10;
 const LOOK_AHEAD_COOLDOWN_TICKS = 300;
 const FALLBACK_IDLE_COOLDOWN_TICKS = 160;
 const MAX_PLAN_STEPS = 4;
+const WORKSTATION_SCAN_BATCH_SIZE = 24;
 
 const HAS_DIRECT_SPAWN = typeof gametest.spawnSimulatedPlayer === "function";
+
+const CHEST_BLOCK_IDS = new Set([
+  "minecraft:chest",
+  "minecraft:barrel",
+  "minecraft:trapped_chest"
+]);
+
+const FURNACE_BLOCK_IDS = new Set([
+  "minecraft:furnace",
+  "minecraft:lit_furnace",
+  "minecraft:blast_furnace",
+  "minecraft:lit_blast_furnace",
+  "minecraft:smoker",
+  "minecraft:lit_smoker"
+]);
 
 const LONG_RUNNING_SKILLS = new Set([
   "chopTree",
@@ -83,7 +99,9 @@ const ARG_DEPENDENT_SKILLS = new Set([
   "giveItem",
   "virtualCraft",
   "mineVein",
-  "smeltItems"
+  "smeltItems",
+  "followEntity",
+  "chestInteract"
 ]);
 
 const GENERIC_PLAYER_PLACEHOLDERS = new Set([
@@ -162,6 +180,8 @@ configureDecisionBucket({ capacity: 20, refillPerMinute: 180 });
 
 const npcs = new Map(); // npcId -> ctx
 const botEntityToNpcId = new Map(); // entity.id -> npcId
+const allyEntityIds = new Set(); // live NPC entity IDs shared via ctx.memory.allyEntityIds
+const activeWorkstationScans = new Map(); // npcId -> { kind: "job" | "interval", handle }
 const pendingSpawns = []; // fallback queue if direct spawnSimulatedPlayer is unavailable
 
 let activeHarnessTest = null;
@@ -172,15 +192,17 @@ function stripColors(text) {
   return String(text ?? "").replace(/§[0-9a-fk-or]/gi, "");
 }
 
-function isEntityValid(entity) {
-  if (!entity) return false;
+function cancelWorkstationScan(npcId) {
+  const active = activeWorkstationScans.get(npcId);
+  if (!active) return;
+  activeWorkstationScans.delete(npcId);
   try {
-    if (typeof entity.isValid === "function") return entity.isValid();
-    if (typeof entity.isValid === "boolean") return entity.isValid;
-    return Boolean(entity.location);
-  } catch {
-    return false;
-  }
+    if (active.kind === "job" && typeof system.clearJob === "function") {
+      system.clearJob(active.handle);
+    } else if (active.kind === "interval" && typeof system.clearRun === "function") {
+      system.clearRun(active.handle);
+    }
+  } catch {}
 }
 
 function getRealOnlinePlayers() {
@@ -367,7 +389,7 @@ function buildDefaultArgs(ctx, skillId, trigger = {}) {
     case "chestInteract":
       return { mode: "deposit" };
     case "virtualCraft": {
-      const craftItem = findMissingToolCraft(ctx.sensors?.inventoryCounts) ?? "planks";
+      const craftItem = findMissingToolCraft(ctx.sensors?.inventoryCounts, ctx.memory) ?? "planks";
       return { item: craftItem, count: 1 };
     }
     default:
@@ -461,6 +483,14 @@ async function runAiBrain(ctx, trigger = {}) {
   if (!npcs.has(ctx.id) || !isEntityValid(ctx.bot)) return;
   if (!hasNearbyRealPlayer(ctx)) return;
 
+  if (ctx.memory.brainInFlight) {
+    if (trigger?.reason === "player_chat") {
+      ctx.memory.pendingChatTrigger = trigger;
+    }
+    return;
+  }
+
+  ctx.memory.brainInFlight = true;
   runner.setDecisionPending(ctx.id, true, system.currentTick);
   try {
     const compact = serializeState(ctx, {
@@ -517,7 +547,11 @@ async function runAiBrain(ctx, trigger = {}) {
             ctx,
             first.skillId,
             mergeSkillArgs(ctx, first.skillId, first.args, trigger),
-            { source: "heavy_plan", force: shouldInterrupt }
+            {
+              source: "heavy_plan",
+              force: Boolean(shouldInterrupt || isChatTrigger),
+              respectCriticalReflex: true
+            }
           );
           if (res.started) {
             ctx.memory.consecutiveFailures = 0;
@@ -551,9 +585,14 @@ async function runAiBrain(ctx, trigger = {}) {
           ALLOWED_AI_SKILL_IDS.has(chatRes.data.skillId.trim())
             ? chatRes.data.skillId.trim()
             : null;
+        const isDirectChatOrder = Boolean(isChatTrigger && chatSkill);
         const chosenSkill = chatSkill ?? pickedId;
 
-        if (chosenSkill && ALLOWED_AI_SKILL_IDS.has(chosenSkill) && shouldInterrupt) {
+        if (
+          chosenSkill &&
+          ALLOWED_AI_SKILL_IDS.has(chosenSkill) &&
+          (isDirectChatOrder || shouldInterrupt)
+        ) {
           const rawArgs =
             chatRes.data.args && typeof chatRes.data.args === "object"
               ? chatRes.data.args
@@ -561,7 +600,8 @@ async function runAiBrain(ctx, trigger = {}) {
           const mergedArgs = mergeSkillArgs(ctx, chosenSkill, rawArgs, trigger);
           const started = runner.startSkill(ctx, chosenSkill, mergedArgs, {
             source: "fast_chat",
-            force: Boolean(stage1.interruptCurrent?.yes)
+            force: isDirectChatOrder ? true : Boolean(stage1.interruptCurrent?.yes),
+            respectCriticalReflex: true
           });
           if (started.started) {
             scheduleLookAhead(ctx, chosenSkill);
@@ -576,7 +616,8 @@ async function runAiBrain(ctx, trigger = {}) {
       const args = buildDefaultArgs(ctx, pickedId, trigger);
       const started = runner.startSkill(ctx, pickedId, args, {
         source: "decision",
-        force: Boolean(stage1.interruptCurrent?.yes)
+        force: Boolean(stage1.interruptCurrent?.yes),
+        respectCriticalReflex: true
       });
       if (started.started) {
         scheduleLookAhead(ctx, pickedId);
@@ -588,8 +629,20 @@ async function runAiBrain(ctx, trigger = {}) {
   } catch {
     fallbackAfterAiUnavailable(ctx, trigger);
   } finally {
+    ctx.memory.brainInFlight = false;
     if (npcs.has(ctx.id)) {
       runner.setDecisionPending(ctx.id, false, system.currentTick);
+      if (ctx.memory.pendingChatTrigger && isEntityValid(ctx.bot)) {
+        const nextTrigger = ctx.memory.pendingChatTrigger;
+        ctx.memory.pendingChatTrigger = null;
+        system.run(() => {
+          if (npcs.has(ctx.id) && isEntityValid(ctx.bot)) {
+            runAiBrain(ctx, nextTrigger);
+          }
+        });
+      }
+    } else {
+      ctx.memory.pendingChatTrigger = null;
     }
   }
 }
@@ -652,12 +705,17 @@ function createNpcContext(bot, name, ownerName, spawnPos, testHandle = null) {
       bedPos: null,
       chestPos: null,
       furnacePos: null,
+      tablePos: null,
+      allyEntityIds,
       ownerName: ownerName ?? null,
       teamId: null,
       recentChat: [],
       planQueue: [],
       summary: "",
       summaryPending: false,
+      brainInFlight: false,
+      pendingChatTrigger: null,
+      workstationScanGen: 0,
       lastChatTick: -999,
       lastLookAheadTick: -999,
       lastDecisionFailTick: -999,
@@ -678,39 +736,129 @@ function createNpcContext(bot, name, ownerName, spawnPos, testHandle = null) {
 }
 
 function scanHomeWorkstations(ctx, centerPos) {
+  if (!ctx || !centerPos) return;
+
+  cancelWorkstationScan(ctx.id);
   const origin = floorPos(centerPos);
-  for (let dy = -2; dy <= 2; dy++) {
-    for (let dx = -6; dx <= 6; dx++) {
-      for (let dz = -6; dz <= 6; dz++) {
-        const pos = { x: origin.x + dx, y: origin.y + dy, z: origin.z + dz };
-        const block = getBlockSafe(ctx.dimension, pos);
-        if (!block) continue;
-        const id = block.typeId;
-        if (!ctx.memory.bedPos && (id === "minecraft:bed" || id.endsWith("_bed"))) {
-          ctx.memory.bedPos = pos;
-        } else if (
-          !ctx.memory.chestPos &&
-          (id === "minecraft:chest" || id === "minecraft:barrel" || id === "minecraft:trapped_chest")
-        ) {
-          ctx.memory.chestPos = pos;
-        } else if (
-          !ctx.memory.furnacePos &&
-          (id === "minecraft:furnace" || id === "minecraft:lit_furnace" || id === "minecraft:blast_furnace")
-        ) {
-          ctx.memory.furnacePos = pos;
+  const scanGen = (ctx.memory.workstationScanGen ?? 0) + 1;
+  ctx.memory.workstationScanGen = scanGen;
+
+  const inspectOffset = (dx, dy, dz) => {
+    const pos = { x: origin.x + dx, y: origin.y + dy, z: origin.z + dz };
+    const block = getBlockSafe(ctx.dimension, pos);
+    if (!block) return;
+    const id = block.typeId;
+    if (!ctx.memory.bedPos && (id === "minecraft:bed" || id.endsWith("_bed"))) {
+      ctx.memory.bedPos = pos;
+    } else if (!ctx.memory.chestPos && CHEST_BLOCK_IDS.has(id)) {
+      ctx.memory.chestPos = pos;
+    } else if (!ctx.memory.furnacePos && FURNACE_BLOCK_IDS.has(id)) {
+      ctx.memory.furnacePos = pos;
+    } else if (!ctx.memory.tablePos && id === "minecraft:crafting_table") {
+      ctx.memory.tablePos = pos;
+    }
+  };
+
+  const hasAllWorkstations = () =>
+    Boolean(
+      ctx.memory.bedPos &&
+        ctx.memory.chestPos &&
+        ctx.memory.furnacePos &&
+        ctx.memory.tablePos
+    );
+
+  const isScanCurrent = () =>
+    ctx.memory.workstationScanGen === scanGen &&
+    npcs.has(ctx.id) &&
+    isEntityValid(ctx.bot);
+
+  if (typeof system.runJob === "function") {
+    const jobId = system.runJob(
+      (function* () {
+        let reads = 0;
+        try {
+          for (let dy = -2; dy <= 2; dy++) {
+            for (let dx = -6; dx <= 6; dx++) {
+              for (let dz = -6; dz <= 6; dz++) {
+                if (!isScanCurrent() || hasAllWorkstations()) return;
+                inspectOffset(dx, dy, dz);
+                reads++;
+                if (reads >= WORKSTATION_SCAN_BATCH_SIZE) {
+                  reads = 0;
+                  yield;
+                }
+              }
+            }
+          }
+        } finally {
+          if (ctx.memory.workstationScanGen === scanGen) {
+            activeWorkstationScans.delete(ctx.id);
+          }
+        }
+      })()
+    );
+    activeWorkstationScans.set(ctx.id, { kind: "job", handle: jobId });
+    return;
+  }
+
+  // Fallback for older BDS builds without system.runJob
+  let dy = -2;
+  let dx = -6;
+  let dz = -6;
+  const runId = system.runInterval(() => {
+    const finish = () => {
+      try {
+        system.clearRun(runId);
+      } catch {}
+      if (ctx.memory.workstationScanGen === scanGen) {
+        activeWorkstationScans.delete(ctx.id);
+      }
+    };
+
+    if (!isScanCurrent() || hasAllWorkstations()) {
+      finish();
+      return;
+    }
+
+    let reads = 0;
+    while (reads < WORKSTATION_SCAN_BATCH_SIZE) {
+      if (!isScanCurrent() || hasAllWorkstations()) {
+        finish();
+        return;
+      }
+
+      inspectOffset(dx, dy, dz);
+      reads++;
+
+      dz++;
+      if (dz > 6) {
+        dz = -6;
+        dx++;
+        if (dx > 6) {
+          dx = -6;
+          dy++;
+          if (dy > 2) {
+            finish();
+            return;
+          }
         }
       }
     }
-  }
+  }, 1);
+  activeWorkstationScans.set(ctx.id, { kind: "interval", handle: runId });
 }
 
 function registerSpawnedBot(bot, req, testHandle = null) {
   const ctx = createNpcContext(bot, req.name, req.ownerName, req.pos, testHandle);
-  scanHomeWorkstations(ctx, req.pos);
 
   npcs.set(ctx.id, ctx);
-  if (bot.id) botEntityToNpcId.set(bot.id, ctx.id);
+  if (bot.id) {
+    ctx._botEntityId = bot.id;
+    botEntityToNpcId.set(bot.id, ctx.id);
+    allyEntityIds.add(bot.id);
+  }
   runner.registerNpc(ctx);
+  scanHomeWorkstations(ctx, req.pos);
 
   req.reply?.(`§a[AI-NPC] Spawned ${ctx.name} (${ctx.id}).`);
   return true;
@@ -740,8 +888,20 @@ function spawnQueuedNpcViaHarness(req) {
 
 function removeNpc(ctx) {
   if (!ctx) return;
+  ctx.memory.workstationScanGen = (ctx.memory.workstationScanGen ?? 0) + 1;
+  ctx.memory.pendingChatTrigger = null;
+  cancelWorkstationScan(ctx.id);
   runner.unregisterNpc(ctx.id, ctx);
-  if (ctx.bot?.id) botEntityToNpcId.delete(ctx.bot.id);
+
+  let botId = ctx._botEntityId ?? null;
+  try {
+    if (ctx.bot?.id) botId = ctx.bot.id;
+  } catch {}
+  if (botId) {
+    botEntityToNpcId.delete(botId);
+    allyEntityIds.delete(botId);
+  }
+
   npcs.delete(ctx.id);
   try {
     ctx.bot?.disconnect?.();
@@ -909,7 +1069,7 @@ function buildHelpText() {
     "§b[AI-NPC] Commands (use /npc or !npc):\n" +
     "§f/npc spawn <name> §7- Spawn an AI NPC near you\n" +
     "§f/npc remove <name|all> §7- Despawn NPC(s)\n" +
-    "§f/npc home [name] §7- Set home + scan bed/chest/furnace\n" +
+    "§f/npc home [name] §7- Set home + scan bed/chest/furnace/table\n" +
     "§f/npc stop [name] §7- Stop active task and clear plan\n" +
     "§f/npc status §7- Show NPC & AI quota stats\n" +
     "§f/npc debug [name] §7- Print live diagnostics for NPC(s)"
@@ -963,6 +1123,7 @@ function executeNpcAction(sender, reply, sub, arg) {
       ctx.memory.bedPos = null;
       ctx.memory.chestPos = null;
       ctx.memory.furnacePos = null;
+      ctx.memory.tablePos = null;
       scanHomeWorkstations(ctx, pos);
     }
     reply(`§a[AI-NPC] Set home (${pos.x}, ${pos.y}, ${pos.z}) for ${targets.length} NPC(s).`);
@@ -1162,9 +1323,10 @@ world.afterEvents.entityDie.subscribe((ev) => {
   if (deadNpcId) {
     const ctx = npcs.get(deadNpcId);
     if (ctx) {
-      runner.unregisterNpc(ctx.id, ctx);
+      removeNpc(ctx);
+    } else if (dead?.id) {
       botEntityToNpcId.delete(dead.id);
-      npcs.delete(ctx.id);
+      allyEntityIds.delete(dead.id);
     }
     return;
   }
