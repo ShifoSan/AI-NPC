@@ -1,12 +1,17 @@
 import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js";
 import {
+  dropItemExact,
+  getBlockSafe,
   getContainer,
   getInventoryCounts,
+  isEntityValid,
+  lookAtPos,
   stopMoving
 } from "../../core/primitives.js";
 
 const LOW_SLOT_THRESHOLD = 4;
 const TARGET_EMPTY_SLOTS = 6;
+const THROW_DIST = 2.8;
 
 const PROTECTED_SUFFIXES = [
   "_pickaxe",
@@ -98,6 +103,13 @@ const CLUTTER_KEEP_LIMITS = {
   "minecraft:cobblestone": 64
 };
 
+const CARDINAL_DIRS = [
+  { dx: 1, dz: 0 },
+  { dx: -1, dz: 0 },
+  { dx: 0, dz: 1 },
+  { dx: 0, dz: -1 }
+];
+
 function isProtectedItem(typeId) {
   if (PROTECTED_SET.has(typeId)) return true;
   for (const prefix of PROTECTED_PREFIXES) {
@@ -109,6 +121,12 @@ function isProtectedItem(typeId) {
   return false;
 }
 
+function isBlockSolid(block) {
+  if (!block) return true;
+  if (typeof block.isSolid === "boolean") return block.isSolid;
+  return !block.isAir && !block.isLiquid;
+}
+
 function findNextTrashSlot(container) {
   const seen = {};
   for (let i = 0; i < container.size; i++) {
@@ -118,11 +136,41 @@ function findNextTrashSlot(container) {
 
     const keepLimit = CLUTTER_KEEP_LIMITS[item.typeId];
     const prior = seen[item.typeId] ?? 0;
-    seen[item.typeId] = prior + item.amount;
+    const total = prior + item.amount;
+    seen[item.typeId] = total;
 
-    if (prior >= keepLimit) return i;
+    if (prior >= keepLimit) {
+      return { slot: i, dropCount: item.amount };
+    }
+    if (total > keepLimit) {
+      return { slot: i, dropCount: total - keepLimit };
+    }
   }
-  return -1;
+  return null;
+}
+
+function pickClearThrowTarget(ctx) {
+  const botPos = ctx.bot.location;
+  if (!botPos || !ctx.dimension) return undefined;
+
+  let checks = 0;
+  let clearTargetPos;
+  for (const dir of CARDINAL_DIRS) {
+    const candidate = {
+      x: botPos.x + dir.dx * THROW_DIST,
+      y: botPos.y + 0.6,
+      z: botPos.z + dir.dz * THROW_DIST
+    };
+    const block = getBlockSafe(ctx.dimension, candidate);
+    checks++;
+    if (block && !isBlockSolid(block)) {
+      clearTargetPos = candidate;
+      break;
+    }
+  }
+
+  if (checks > 0) ctx.budget?.consumeScan?.(checks);
+  return clearTargetPos;
 }
 
 export default defineSkill({
@@ -130,9 +178,10 @@ export default defineSkill({
   category: "utility",
   priority: SkillPriority.SURVIVAL,
   interruptible: true,
-  description: "Drops low-value clutter when inventory has 4 or fewer empty slots.",
+  description: "Drops low-value clutter away from the bot when inventory has 4 or fewer empty slots.",
 
   canRun(ctx) {
+    if (!isEntityValid(ctx.bot)) return false;
     if ((ctx.sensors?.emptySlots ?? 36) <= LOW_SLOT_THRESHOLD) return true;
     return getInventoryCounts(ctx.bot).emptySlots <= LOW_SLOT_THRESHOLD;
   },
@@ -140,13 +189,12 @@ export default defineSkill({
   start(ctx) {
     stopMoving(ctx);
     ctx.skillState = {
-      droppedStacks: 0,
-      attemptsOnSlot: 0,
-      lastSlot: -1
+      droppedStacks: 0
     };
   },
 
   tick(ctx) {
+    if (!isEntityValid(ctx.bot)) return SkillResult.failed("bot_invalid");
     const s = ctx.skillState;
     const container = getContainer(ctx.bot);
     if (!container) return SkillResult.failed("no_container");
@@ -159,58 +207,34 @@ export default defineSkill({
       return SkillResult.success(`dropped_${s.droppedStacks}_clutter_stacks`);
     }
 
-    const slot = findNextTrashSlot(container);
-    if (slot === -1) {
+    const trash = findNextTrashSlot(container);
+    if (!trash) {
       return s.droppedStacks > 0
         ? SkillResult.success(`dropped_${s.droppedStacks}_clutter_stacks`)
         : SkillResult.failed("no_trash_to_drop");
     }
 
-    const itemBefore = container.getItem(slot);
+    const itemBefore = container.getItem(trash.slot);
     if (!itemBefore) return SkillResult.running();
 
-    // Move to hotbar slot 0 if in main inventory, then drop
-    let hotbarSlot = slot;
-    if (slot >= 9) {
-      container.swapItems(slot, 0, container);
-      hotbarSlot = 0;
+    if (ctx.budget?.canScan && !ctx.budget.canScan()) {
+      return SkillResult.running();
     }
 
-    try {
-      ctx.bot.selectedSlotIndex = hotbarSlot;
-      ctx.bot.dropSelectedItem();
-    } catch {
+    const clearTargetPos = pickClearThrowTarget(ctx);
+    if (clearTargetPos) {
+      lookAtPos(ctx, clearTargetPos);
+    }
+
+    const dropped = dropItemExact(ctx, itemBefore.typeId, trash.dropCount, {
+      targetPos: clearTargetPos,
+      throwDist: THROW_DIST
+    });
+    if (dropped === 0) {
       return SkillResult.failed("drop_failed");
     }
 
-    // Fallback if dropSelectedItem only dropped 1 item from a large stack
-    const itemAfter = container.getItem(hotbarSlot);
-    if (itemAfter && itemAfter.typeId === itemBefore.typeId) {
-      if (s.lastSlot === hotbarSlot) {
-        s.attemptsOnSlot++;
-      } else {
-        s.lastSlot = hotbarSlot;
-        s.attemptsOnSlot = 1;
-      }
-
-      if (s.attemptsOnSlot >= 2) {
-        try {
-          const dropPos = {
-            x: ctx.bot.location.x,
-            y: ctx.bot.location.y + 1,
-            z: ctx.bot.location.z
-          };
-          ctx.dimension.spawnItem(itemAfter, dropPos);
-          container.setItem(hotbarSlot, undefined);
-          s.droppedStacks++;
-          s.attemptsOnSlot = 0;
-        } catch {}
-      }
-    } else {
-      s.droppedStacks++;
-      s.attemptsOnSlot = 0;
-    }
-
+    s.droppedStacks++;
     return SkillResult.running();
   },
 
