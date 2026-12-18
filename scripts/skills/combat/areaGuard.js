@@ -144,7 +144,8 @@ function buildPatrolPoints(center, radius) {
 
 function resolvePatrolWaypoint(ctx, pos) {
   if (!pos || !ctx?.dimension) return null;
-  const res = findSurfaceY(ctx.dimension, pos.x, Math.floor(pos.y), pos.z, 4);
+  // maxDelta = 3 => <= (2 * 3 + 1) * 3 = 21 reads (<= 24 including worst-case tryStepUpLedge)
+  const res = findSurfaceY(ctx.dimension, pos.x, Math.floor(pos.y), pos.z, 3);
   if (res.checks > 0) {
     ctx.budget?.consumeScan?.(res.checks);
   }
@@ -416,16 +417,7 @@ export default defineSkill({
     ) {
       stopMoving(ctx);
       state.patrolIndex = (state.patrolIndex + 1) % state.patrolPoints.length;
-      const nextPoint = state.patrolPoints[state.patrolIndex];
-      const resolved = resolvePatrolWaypoint(ctx, nextPoint);
-      if (resolved) {
-        state.patrolPoints[state.patrolIndex] = resolved;
-        state.patrolResolvedIndex = state.patrolIndex;
-      } else {
-        // Fall back through center if next patrol point has no valid surface
-        state.patrolResolvedIndex = -1;
-        state.phase = "return_center";
-      }
+      state.patrolResolvedIndex = -1;
       state.pauseUntilTick = ctx.tick + WAYPOINT_PAUSE_TICKS;
       state.waypointStartTick = ctx.tick;
       state.lastNavTick = -999;

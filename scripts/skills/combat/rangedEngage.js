@@ -141,10 +141,10 @@ function pickKitePoint(ctx, targetPos) {
   let checks = 0;
 
   for (const offset of KITE_ANGLES_RAD) {
-    // findSurfaceY(..., delta) performs at most 2 * delta + 3 unique block reads
+    // findSurfaceY(..., delta) performs up to (2 * delta + 1) * 3 = 6 * delta + 3 block reads
     const remaining = KITE_CHECK_BUDGET - checks;
     if (remaining < 3) break;
-    const maxDelta = Math.min(3, Math.floor((remaining - 3) / 2));
+    const maxDelta = Math.min(3, Math.floor((remaining - 3) / 6));
 
     const angle = baseAngle + offset;
     const tx = botPos.x + Math.cos(angle) * stepDist;
