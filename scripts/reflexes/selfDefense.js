@@ -1,10 +1,12 @@
 import { defineSkill, SkillPriority, SkillResult } from "../core/contracts.js";
 import {
   dist,
+  equipBestWeapon,
+  hasLineOfSight,
+  isEntityAlive,
+  isEntityValid,
   lookAtEntity,
-  moveDirectTo,
   navigateTo,
-  selectItemMatching,
   stopMoving
 } from "../core/primitives.js";
 
@@ -12,59 +14,37 @@ const DAMAGE_WINDOW_TICKS = 60;
 const MIN_HP_RATIO = 0.35;
 const ATTACK_REACH = 3.2;
 const MAX_ENGAGE_DIST = 16;
+const MAX_ENGAGE_TICKS = 160;
 const ATTACK_COOLDOWN_TICKS = 10;
 const NAV_REFRESH_TICKS = 10;
+const STALL_WINDOW_TICKS = 25;
+const MAX_STALL_WINDOWS = 3;
+const MIN_CLOSE_DIST = 0.5;
+const CHASE_SPEED = 1.0;
 
-// Ordered by Bedrock melee effectiveness across swords and axes
-const WEAPON_PRIORITY = Object.freeze([
-  "minecraft:netherite_sword",
-  "minecraft:diamond_sword",
-  "minecraft:netherite_axe",
-  "minecraft:iron_sword",
-  "minecraft:diamond_axe",
-  "minecraft:stone_sword",
-  "minecraft:iron_axe",
-  "minecraft:golden_sword",
-  "minecraft:wooden_sword",
-  "minecraft:stone_axe",
-  "minecraft:golden_axe",
-  "minecraft:wooden_axe"
-]);
+function isFriendlyOrExcluded(ctx, attacker) {
+  if (!attacker) return true;
+  if (attacker.id && ctx.bot?.id && attacker.id === ctx.bot.id) return true;
+  if (attacker.typeId === "minecraft:creeper") return true;
 
-function isEntityValid(entity) {
-  if (!entity) return false;
-  try {
-    if (typeof entity.isValid === "function") return entity.isValid();
-    if (typeof entity.isValid === "boolean") return entity.isValid;
-    return Boolean(entity.location);
-  } catch {
-    return false;
+  const ownerName = ctx.memory?.ownerName;
+  if (ownerName && typeof attacker.name === "string") {
+    if (attacker.name.toLowerCase() === ownerName.toLowerCase()) return true;
   }
-}
 
-function isEntityAlive(entity) {
-  if (!isEntityValid(entity)) return false;
-  try {
-    const health = entity.getComponent?.("minecraft:health");
-    if (health && health.currentValue <= 0) return false;
+  if (ctx.memory?.allyEntityIds?.has?.(attacker.id)) return true;
+
+  if (ctx.memory?.teamId && attacker.teamId && attacker.teamId === ctx.memory.teamId) {
     return true;
-  } catch {
-    return false;
   }
-}
 
-function equipBestWeapon(bot) {
-  for (const weaponId of WEAPON_PRIORITY) {
-    const slot = selectItemMatching(bot, (id) => id === weaponId);
-    if (slot !== -1) return { weaponId, slot };
-  }
-  return { weaponId: null, slot: -1 };
+  return false;
 }
 
 function getValidAttacker(ctx) {
   const attacker = ctx.sensors?.lastAttacker;
   if (!isEntityAlive(attacker)) return null;
-  if (attacker.id && ctx.bot?.id && attacker.id === ctx.bot.id) return null;
+  if (isFriendlyOrExcluded(ctx, attacker)) return null;
   try {
     if (attacker.dimension && ctx.dimension && attacker.dimension.id !== ctx.dimension.id) {
       return null;
@@ -82,7 +62,7 @@ export default defineSkill({
   priority: SkillPriority.REFLEX_HIGH,
   interruptible: true,
   isReflex: true,
-  description: "Equips best sword or axe and fights back against a recent attacker when HP > 35%.",
+  description: "Equips best weapon and retaliates against hostile attackers with LOS and stall guards.",
 
   canRun(ctx) {
     if (!isEntityValid(ctx?.bot)) return false;
@@ -102,8 +82,16 @@ export default defineSkill({
     state.weaponId = weaponId;
     state.weaponSlot = slot;
     state.target = getValidAttacker(ctx);
+    state.startTick = ctx.tick;
     state.lastAttackTick = -999;
     state.lastNavTick = -999;
+    state.lastProgressTick = ctx.tick;
+    state.stallCount = 0;
+    try {
+      state.lastTargetDist = state.target ? dist(ctx.bot.location, state.target.location) : Infinity;
+    } catch {
+      state.lastTargetDist = Infinity;
+    }
   },
 
   tick(ctx) {
@@ -115,11 +103,15 @@ export default defineSkill({
     }
 
     const state = ctx.skillState;
+    if (ctx.tick - state.startTick >= MAX_ENGAGE_TICKS) {
+      return SkillResult.failed("engage_timeout");
+    }
+
     const latestAttacker = getValidAttacker(ctx);
     if (latestAttacker) state.target = latestAttacker;
 
     const target = state.target;
-    if (!isEntityAlive(target)) {
+    if (!isEntityAlive(target) || isFriendlyOrExcluded(ctx, target)) {
       return SkillResult.success("attacker_eliminated");
     }
 
@@ -147,8 +139,13 @@ export default defineSkill({
 
     lookAtEntity(ctx, target);
 
-    if (d <= ATTACK_REACH) {
+    const canHit = d <= ATTACK_REACH && hasLineOfSight(ctx, target, 8);
+    if (canHit) {
       stopMoving(ctx);
+      state.stallCount = 0;
+      state.lastProgressTick = ctx.tick;
+      state.lastTargetDist = d;
+
       if (ctx.tick - state.lastAttackTick >= ATTACK_COOLDOWN_TICKS) {
         try {
           if (typeof ctx.bot.attackEntity === "function") {
@@ -161,11 +158,27 @@ export default defineSkill({
         }
         state.lastAttackTick = ctx.tick;
       }
-    } else if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
-      const nav = navigateTo(ctx, target.location, 1.1);
-      if (!nav) {
-        moveDirectTo(ctx, target.location, 1.1);
+      return SkillResult.running();
+    }
+
+    // Track whether we are closing distance across 25-tick windows
+    if (ctx.tick - state.lastProgressTick >= STALL_WINDOW_TICKS) {
+      const closed =
+        Number.isFinite(state.lastTargetDist) && state.lastTargetDist - d >= MIN_CLOSE_DIST;
+      if (closed) {
+        state.stallCount = 0;
+      } else {
+        state.stallCount = (state.stallCount ?? 0) + 1;
+        if (state.stallCount >= MAX_STALL_WINDOWS) {
+          return SkillResult.failed("target_unreachable");
+        }
       }
+      state.lastTargetDist = d;
+      state.lastProgressTick = ctx.tick;
+    }
+
+    if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
+      navigateTo(ctx, target.location, CHASE_SPEED);
       state.lastNavTick = ctx.tick;
     }
 
