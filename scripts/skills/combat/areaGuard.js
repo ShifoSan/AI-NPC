@@ -1,12 +1,15 @@
 import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js";
 import {
   dist,
-  getBlockSafe,
+  equipBestWeapon,
+  findSurfaceY,
+  hasLineOfSight,
+  isEntityAlive,
+  isEntityValid,
   lookAtEntity,
   lookAtPos,
-  moveDirectTo,
   navigateTo,
-  selectItemMatching,
+  navigateToEntity,
   stopMoving
 } from "../../core/primitives.js";
 
@@ -18,21 +21,10 @@ const NAV_REFRESH_TICKS = 10;
 const WAYPOINT_REACH_DIST = 2.4;
 const WAYPOINT_TIMEOUT_TICKS = 90;
 const WAYPOINT_PAUSE_TICKS = 24;
-
-const WEAPON_PRIORITY = Object.freeze([
-  "minecraft:netherite_sword",
-  "minecraft:diamond_sword",
-  "minecraft:netherite_axe",
-  "minecraft:iron_sword",
-  "minecraft:diamond_axe",
-  "minecraft:stone_sword",
-  "minecraft:iron_axe",
-  "minecraft:golden_sword",
-  "minecraft:wooden_sword",
-  "minecraft:stone_axe",
-  "minecraft:golden_axe",
-  "minecraft:wooden_axe"
-]);
+const STALL_WINDOW_TICKS = 25;
+const STALL_MIN_MOVE = 0.4;
+const MAX_CHASE_STALLS = 3;
+const UNREACHABLE_IGNORE_TICKS = 120;
 
 const HOSTILE_FALLBACK_TYPES = new Set([
   "minecraft:zombie",
@@ -67,28 +59,6 @@ const HOSTILE_FALLBACK_TYPES = new Set([
   "minecraft:warden"
 ]);
 
-function isEntityValid(entity) {
-  if (!entity) return false;
-  try {
-    if (typeof entity.isValid === "function") return entity.isValid();
-    if (typeof entity.isValid === "boolean") return entity.isValid;
-    return Boolean(entity.location);
-  } catch {
-    return false;
-  }
-}
-
-function isEntityAlive(entity) {
-  if (!isEntityValid(entity)) return false;
-  try {
-    const health = entity.getComponent?.("minecraft:health");
-    if (health && health.currentValue <= 0) return false;
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function isValidPos(pos) {
   return (
     pos &&
@@ -101,15 +71,7 @@ function isValidPos(pos) {
   );
 }
 
-function equipBestWeapon(bot) {
-  for (const weaponId of WEAPON_PRIORITY) {
-    const slot = selectItemMatching(bot, (id) => id === weaponId);
-    if (slot !== -1) return slot;
-  }
-  return -1;
-}
-
-function findHostileInArea(ctx, center, radius) {
+function findHostileInArea(ctx, center, radius, ignoredThreats = null) {
   if (!isEntityValid(ctx?.bot)) return null;
   const botPos = ctx.bot.location;
 
@@ -119,6 +81,10 @@ function findHostileInArea(ctx, center, radius) {
   const consider = (entity) => {
     if (!isEntityAlive(entity)) return;
     if (entity.id && ctx.bot.id && entity.id === ctx.bot.id) return;
+    if (entity.id && ignoredThreats) {
+      const until = ignoredThreats.get(entity.id);
+      if (until !== undefined && ctx.tick < until) return;
+    }
     try {
       if (entity.dimension && ctx.dimension && entity.dimension.id !== ctx.dimension.id) return;
       if (dist(center, entity.location) > radius) return;
@@ -176,18 +142,15 @@ function buildPatrolPoints(center, radius) {
   ];
 }
 
-function isWaypointSafe(ctx, pos) {
-  // Single point check = 3 block reads (strictly <= 24 per tick)
-  const y = Math.floor(pos.y);
-  const ground = getBlockSafe(ctx.dimension, { x: pos.x, y: y - 1, z: pos.z });
-  const feet = getBlockSafe(ctx.dimension, { x: pos.x, y, z: pos.z });
-  const head = getBlockSafe(ctx.dimension, { x: pos.x, y: y + 1, z: pos.z });
-  ctx.budget?.consumeScan?.(3);
-
-  if (!ground || !feet || !head) return true; // unloaded chunk fallback
-  const lava = (b) => b.typeId === "minecraft:lava" || b.typeId === "minecraft:flowing_lava";
-  if (lava(ground) || lava(feet) || lava(head)) return false;
-  return !feet.isSolid && !head.isSolid;
+function resolvePatrolWaypoint(ctx, pos) {
+  if (!pos || !ctx?.dimension) return null;
+  // maxDelta = 3 => <= (2 * 3 + 1) * 3 = 21 reads (<= 24 including worst-case tryStepUpLedge)
+  const res = findSurfaceY(ctx.dimension, pos.x, Math.floor(pos.y), pos.z, 3);
+  if (res.checks > 0) {
+    ctx.budget?.consumeScan?.(res.checks);
+  }
+  if (res.y === null) return null;
+  return { x: pos.x, y: res.y, z: pos.z };
 }
 
 function setSprintingSafe(bot, value) {
@@ -223,6 +186,7 @@ export default defineSkill({
 
     state.patrolPoints = state.center ? buildPatrolPoints(state.center, state.radius) : [];
     state.patrolIndex = 0;
+    state.patrolResolvedIndex = -1;
     state.phase = "return_center";
     state.waypointStartTick = ctx.tick;
     state.pauseUntilTick = -1;
@@ -231,6 +195,27 @@ export default defineSkill({
     state.weaponSlot = -1;
     state.lastAttackTick = -999;
     state.lastNavTick = -999;
+    state.lastProgressTick = ctx.tick;
+    try {
+      state.lastProgressPos = isEntityValid(ctx.bot) ? { ...ctx.bot.location } : null;
+    } catch {
+      state.lastProgressPos = null;
+    }
+    state.stallCount = 0;
+    state.ignoredThreats = new Map();
+  },
+
+  resume(ctx) {
+    const state = ctx.skillState;
+    state.lastNavTick = -999;
+    state.lastProgressTick = ctx.tick;
+    try {
+      state.lastProgressPos = isEntityValid(ctx?.bot) ? { ...ctx.bot.location } : null;
+    } catch {
+      state.lastProgressPos = null;
+    }
+    state.stallCount = 0;
+    state.waypointStartTick = ctx.tick;
   },
 
   tick(ctx) {
@@ -257,17 +242,23 @@ export default defineSkill({
     }
 
     if (!threat) {
-      threat = findHostileInArea(ctx, state.center, state.radius);
+      threat = findHostileInArea(ctx, state.center, state.radius, state.ignoredThreats);
     }
 
     // 2. Engage hostile inside perimeter
     if (threat) {
-      if (state.phase !== "engage") {
-        state.phase = "engage";
-        state.weaponSlot = equipBestWeapon(bot);
+      if (state.phase !== "engage" || state.target !== threat) {
+        if (state.phase !== "engage") {
+          state.phase = "engage";
+          const { slot } = equipBestWeapon(bot);
+          state.weaponSlot = slot;
+        }
+        state.target = threat;
         state.lastNavTick = -999;
+        state.lastProgressTick = ctx.tick;
+        state.lastProgressPos = { ...botPos };
+        state.stallCount = 0;
       }
-      state.target = threat;
 
       if (state.weaponSlot !== -1) {
         try {
@@ -283,12 +274,21 @@ export default defineSkill({
       } catch {
         state.target = null;
         state.phase = "return_center";
+        state.lastNavTick = -999;
         return SkillResult.running();
       }
 
       lookAtEntity(ctx, threat);
 
-      if (d <= ATTACK_REACH) {
+      const inReach = d <= ATTACK_REACH;
+      const hasLos = inReach ? hasLineOfSight(ctx, threat, 8) : false;
+
+      if (inReach && hasLos) {
+        state.stallCount = 0;
+        state.lastProgressTick = ctx.tick;
+        state.lastProgressPos = { ...botPos };
+        state.lastNavTick = -999;
+
         setSprintingSafe(bot, false);
         stopMoving(ctx);
 
@@ -305,11 +305,37 @@ export default defineSkill({
       } else {
         setSprintingSafe(bot, d > 4);
         if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
-          const nav = navigateTo(ctx, targetPos, 1.2);
-          if (!nav) {
-            moveDirectTo(ctx, targetPos, 1.2);
-          }
+          navigateToEntity(ctx, threat, 1.0);
           state.lastNavTick = ctx.tick;
+        }
+
+        // Chase stall check across 25-tick windows
+        if (!state.lastProgressPos) {
+          state.lastProgressPos = { ...botPos };
+          state.lastProgressTick = ctx.tick;
+        } else if (ctx.tick - state.lastProgressTick >= STALL_WINDOW_TICKS) {
+          const moved = dist(botPos, state.lastProgressPos);
+          if (moved < STALL_MIN_MOVE) {
+            state.stallCount++;
+            if (state.stallCount >= MAX_CHASE_STALLS) {
+              if (threat.id) {
+                if (state.ignoredThreats.size > 32) state.ignoredThreats.clear();
+                state.ignoredThreats.set(threat.id, ctx.tick + UNREACHABLE_IGNORE_TICKS);
+              }
+              state.target = null;
+              state.phase = "return_center";
+              state.stallCount = 0;
+              state.lastProgressPos = null;
+              state.lastNavTick = -999;
+              setSprintingSafe(bot, false);
+              stopMoving(ctx);
+              return SkillResult.running();
+            }
+          } else {
+            state.stallCount = 0;
+          }
+          state.lastProgressTick = ctx.tick;
+          state.lastProgressPos = { ...botPos };
         }
       }
 
@@ -320,6 +346,7 @@ export default defineSkill({
     if (state.phase === "engage") {
       state.target = null;
       state.phase = "return_center";
+      state.stallCount = 0;
       state.lastNavTick = -999;
       setSprintingSafe(bot, false);
     }
@@ -331,18 +358,21 @@ export default defineSkill({
 
       if (distToCenter <= WAYPOINT_REACH_DIST) {
         stopMoving(ctx);
+        if (ctx.tick < state.pauseUntilTick) {
+          const lookTarget = state.patrolPoints[state.patrolIndex] ?? state.center;
+          lookAtPos(ctx, lookTarget);
+          return SkillResult.running();
+        }
         state.phase = "patrol";
         state.pauseUntilTick = ctx.tick + WAYPOINT_PAUSE_TICKS;
         state.waypointStartTick = ctx.tick;
+        state.lastNavTick = -999;
         return SkillResult.running();
       }
 
       if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
         lookAtPos(ctx, state.center);
-        const nav = navigateTo(ctx, state.center, 1.0);
-        if (!nav) {
-          moveDirectTo(ctx, state.center, 1.0);
-        }
+        navigateTo(ctx, state.center, 1.0);
         state.lastNavTick = ctx.tick;
       }
 
@@ -360,6 +390,24 @@ export default defineSkill({
       return SkillResult.running();
     }
 
+    // Resolve surface Y for the active patrol waypoint before walking to it
+    if (state.patrolResolvedIndex !== state.patrolIndex && state.patrolPoints.length > 0) {
+      const rawPoint = state.patrolPoints[state.patrolIndex];
+      const resolved = resolvePatrolWaypoint(ctx, rawPoint);
+      if (resolved) {
+        state.patrolPoints[state.patrolIndex] = resolved;
+        state.patrolResolvedIndex = state.patrolIndex;
+      } else {
+        state.patrolIndex = (state.patrolIndex + 1) % state.patrolPoints.length;
+        state.patrolResolvedIndex = -1;
+        state.phase = "return_center";
+        state.pauseUntilTick = ctx.tick + WAYPOINT_PAUSE_TICKS;
+        state.waypointStartTick = ctx.tick;
+        state.lastNavTick = -999;
+        return SkillResult.running();
+      }
+    }
+
     const waypoint = state.patrolPoints[state.patrolIndex] ?? state.center;
     const distToWaypoint = dist(botPos, waypoint);
 
@@ -369,11 +417,7 @@ export default defineSkill({
     ) {
       stopMoving(ctx);
       state.patrolIndex = (state.patrolIndex + 1) % state.patrolPoints.length;
-      const nextPoint = state.patrolPoints[state.patrolIndex];
-      if (!isWaypointSafe(ctx, nextPoint)) {
-        // Fall back through center if next patrol point is obstructed or lava
-        state.phase = "return_center";
-      }
+      state.patrolResolvedIndex = -1;
       state.pauseUntilTick = ctx.tick + WAYPOINT_PAUSE_TICKS;
       state.waypointStartTick = ctx.tick;
       state.lastNavTick = -999;
@@ -382,10 +426,7 @@ export default defineSkill({
 
     if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
       lookAtPos(ctx, waypoint);
-      const nav = navigateTo(ctx, waypoint, 0.95);
-      if (!nav) {
-        moveDirectTo(ctx, waypoint, 0.95);
-      }
+      navigateTo(ctx, waypoint, 0.95);
       state.lastNavTick = ctx.tick;
     }
 

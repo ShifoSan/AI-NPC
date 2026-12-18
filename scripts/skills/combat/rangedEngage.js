@@ -2,9 +2,13 @@ import { world } from "@minecraft/server";
 import { defineSkill, SkillPriority, SkillResult } from "../../core/contracts.js";
 import {
   dist,
-  getBlockSafe,
+  findSurfaceY,
   getContainer,
+  hasLineOfSight,
+  isEntityAlive,
+  isEntityValid,
   lookAtEntity,
+  lookAtPos,
   moveDirectTo,
   navigateTo,
   selectItemMatching,
@@ -21,20 +25,13 @@ const CHARGE_TICKS = 22;
 const POST_SHOT_COOLDOWN = 6;
 const NAV_REFRESH_TICKS = 8;
 const KILL_GRACE_TICKS = 50;
+const KITE_CHECK_BUDGET = 21;
+const LOS_MAX_CHECKS = 20;
+const STALL_WINDOW_TICKS = 25;
+const STALL_MIN_MOVE = 0.4;
+const MAX_LOS_STALLS = 3;
 
-// 3 fan angles * 3 block reads = max 9 block checks per kite pick (<= 24)
 const KITE_ANGLES_RAD = [0, 0.55, -0.55];
-
-function isEntityValid(entity) {
-  if (!entity) return false;
-  try {
-    if (typeof entity.isValid === "function") return entity.isValid();
-    if (typeof entity.isValid === "boolean") return entity.isValid;
-    return Boolean(entity.location);
-  } catch {
-    return false;
-  }
-}
 
 function getEntityHealth(entity) {
   try {
@@ -43,12 +40,6 @@ function getEntityHealth(entity) {
   } catch {
     return null;
   }
-}
-
-function isEntityAlive(entity) {
-  if (!isEntityValid(entity)) return false;
-  const hp = getEntityHealth(entity);
-  return hp === null || hp > 0;
 }
 
 function sameDimension(ctx, entity) {
@@ -115,9 +106,19 @@ function resolveTarget(ctx, targetId) {
   return null;
 }
 
-function isLava(block) {
-  const id = block?.typeId ?? "";
-  return id === "minecraft:lava" || id === "minecraft:flowing_lava";
+function aimAtTarget(ctx, target, targetPos, d) {
+  if (d > 6) {
+    const arcLift = Math.min(2.2, d * d * 0.008);
+    lookAtPos(ctx, {
+      x: targetPos.x,
+      y: targetPos.y + 1.0 + arcLift,
+      z: targetPos.z
+    });
+  } else if (target) {
+    lookAtEntity(ctx, target);
+  } else {
+    lookAtPos(ctx, { x: targetPos.x, y: targetPos.y + 1.0, z: targetPos.z });
+  }
 }
 
 function pickKitePoint(ctx, targetPos) {
@@ -136,28 +137,29 @@ function pickKitePoint(ctx, targetPos) {
 
   const baseAngle = Math.atan2(dz, dx);
   const stepDist = 6;
-  const y = Math.floor(botPos.y);
+  const approxY = Math.floor(botPos.y);
   let checks = 0;
 
   for (const offset of KITE_ANGLES_RAD) {
+    // findSurfaceY(..., delta) performs up to (2 * delta + 1) * 3 = 6 * delta + 3 block reads
+    const remaining = KITE_CHECK_BUDGET - checks;
+    if (remaining < 3) break;
+    const maxDelta = Math.min(3, Math.floor((remaining - 3) / 6));
+
     const angle = baseAngle + offset;
     const tx = botPos.x + Math.cos(angle) * stepDist;
     const tz = botPos.z + Math.sin(angle) * stepDist;
 
-    const ground = getBlockSafe(ctx.dimension, { x: tx, y: y - 1, z: tz });
-    const feet = getBlockSafe(ctx.dimension, { x: tx, y, z: tz });
-    const head = getBlockSafe(ctx.dimension, { x: tx, y: y + 1, z: tz });
-    checks += 3;
+    const res = findSurfaceY(ctx.dimension, tx, approxY, tz, maxDelta);
+    checks += res.checks;
 
-    if (!ground || !feet || !head) continue;
-    if (isLava(ground) || isLava(feet) || isLava(head)) continue;
-    if (ground.isSolid && !feet.isSolid && !head.isSolid) {
-      ctx.budget?.consumeScan?.(checks);
-      return { x: tx, y: botPos.y, z: tz };
+    if (res.y !== null) {
+      if (checks > 0) ctx.budget?.consumeScan?.(checks);
+      return { x: tx, y: res.y, z: tz };
     }
   }
 
-  ctx.budget?.consumeScan?.(checks);
+  if (checks > 0) ctx.budget?.consumeScan?.(checks);
   return {
     x: botPos.x + dx * stepDist,
     y: botPos.y,
@@ -212,6 +214,29 @@ export default defineSkill({
     state.shotsFired = 0;
     state.lastNavTick = -999;
     state.kitePos = null;
+    state.wasBlockedLos = false;
+    state.losStallCount = 0;
+    state.losLastProgressTick = ctx.tick;
+    try {
+      state.losLastProgressPos = isEntityValid(ctx.bot) ? { ...ctx.bot.location } : null;
+    } catch {
+      state.losLastProgressPos = null;
+    }
+  },
+
+  resume(ctx) {
+    const state = ctx.skillState;
+    state.charging = false;
+    state.kitePos = null;
+    state.lastNavTick = -999;
+    state.wasBlockedLos = false;
+    state.losStallCount = 0;
+    state.losLastProgressTick = ctx.tick;
+    try {
+      state.losLastProgressPos = isEntityValid(ctx?.bot) ? { ...ctx.bot.location } : null;
+    } catch {
+      state.losLastProgressPos = null;
+    }
   },
 
   tick(ctx) {
@@ -261,11 +286,13 @@ export default defineSkill({
       return SkillResult.failed("target_lost");
     }
 
-    let d;
+    let botPos;
     let targetPos;
+    let d;
     try {
+      botPos = bot.location;
       targetPos = target.location;
-      d = dist(bot.location, targetPos);
+      d = dist(botPos, targetPos);
     } catch {
       if (state.charging) stopUsingSafe(bot);
       state.charging = false;
@@ -296,6 +323,9 @@ export default defineSkill({
 
     // 1. Target too close (< 8 blocks): kite backward
     if (d < MIN_RANGE) {
+      state.wasBlockedLos = false;
+      state.losStallCount = 0;
+
       const chargeElapsed = state.charging ? ctx.tick - state.chargeStartTick : 0;
 
       // Cancel early draw if target rushes inside 5.5 blocks so we can sprint away
@@ -310,8 +340,8 @@ export default defineSkill({
       }
 
       setSprintingSafe(bot, !state.charging && d < URGENT_KITE_RANGE);
-      moveDirectTo(ctx, state.kitePos, state.charging ? 0.85 : 1.15);
-      lookAtEntity(ctx, target);
+      moveDirectTo(ctx, state.kitePos, state.charging ? 0.85 : 1.0);
+      aimAtTarget(ctx, target, targetPos, d);
 
       if (state.charging && chargeElapsed >= CHARGE_TICKS) {
         stopUsingSafe(bot);
@@ -326,6 +356,9 @@ export default defineSkill({
 
     // 2. Target too far (> 15 blocks): close distance into range
     if (d > MAX_RANGE) {
+      state.wasBlockedLos = false;
+      state.losStallCount = 0;
+
       if (state.charging) {
         stopUsingSafe(bot);
         state.charging = false;
@@ -335,21 +368,65 @@ export default defineSkill({
       lookAtEntity(ctx, target);
 
       if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
-        const nav = navigateTo(ctx, targetPos, 1.15);
-        if (!nav) {
-          moveDirectTo(ctx, targetPos, 1.15);
-        }
+        navigateTo(ctx, targetPos, 1.0);
         state.lastNavTick = ctx.tick;
       }
 
       return SkillResult.running();
     }
 
-    // 3. Optimal engagement band (8-15 blocks): hold steady, aim, charge 22 ticks, release
+    // 3. Optimal engagement band (8-15 blocks): verify LOS before drawing or releasing
     state.kitePos = null;
+    const hasLos = hasLineOfSight(ctx, target, LOS_MAX_CHECKS);
+
+    if (!hasLos) {
+      if (state.charging) {
+        stopUsingSafe(bot);
+        state.charging = false;
+      }
+
+      if (!state.wasBlockedLos || !state.losLastProgressPos) {
+        state.wasBlockedLos = true;
+        state.losLastProgressTick = ctx.tick;
+        state.losLastProgressPos = { ...botPos };
+        state.losStallCount = 0;
+        state.lastNavTick = -999;
+      }
+
+      setSprintingSafe(bot, false);
+      lookAtEntity(ctx, target);
+
+      if (ctx.tick - state.lastNavTick >= NAV_REFRESH_TICKS) {
+        navigateTo(ctx, targetPos, 1.0);
+        state.lastNavTick = ctx.tick;
+      }
+
+      if (ctx.tick - state.losLastProgressTick >= STALL_WINDOW_TICKS) {
+        const moved = dist(botPos, state.losLastProgressPos);
+        if (moved < STALL_MIN_MOVE) {
+          state.losStallCount++;
+          if (state.losStallCount >= MAX_LOS_STALLS) {
+            stopMoving(ctx);
+            return SkillResult.failed("no_line_of_sight");
+          }
+        } else {
+          state.losStallCount = 0;
+        }
+        state.losLastProgressTick = ctx.tick;
+        state.losLastProgressPos = { ...botPos };
+      }
+
+      return SkillResult.running();
+    }
+
+    // Clear sightline: hold steady, aim with vertical arc, charge 22 ticks, release
+    state.wasBlockedLos = false;
+    state.losStallCount = 0;
+    state.losLastProgressPos = null;
+
     setSprintingSafe(bot, false);
     stopMoving(ctx);
-    lookAtEntity(ctx, target);
+    aimAtTarget(ctx, target, targetPos, d);
 
     if (!state.charging) {
       if (ctx.tick >= state.nextShotTick) {
