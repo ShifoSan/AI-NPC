@@ -1,5 +1,10 @@
 import { defineSkill, SkillPriority, SkillResult } from "../core/contracts.js";
-import { EquipmentSlot, equipArmorSlot, getContainer } from "../core/primitives.js";
+import {
+  EquipmentSlot,
+  equipArmorSlot,
+  getContainer,
+  isEntityValid
+} from "../core/primitives.js";
 
 const CHECK_INTERVAL_TICKS = 40;
 const SHIELD_ID = "minecraft:shield";
@@ -48,17 +53,6 @@ const ARMOR_SCORES = Object.freeze({
 });
 
 const lastCheckByBot = new Map();
-
-function isBotValid(bot) {
-  if (!bot) return false;
-  try {
-    if (typeof bot.isValid === "function") return bot.isValid();
-    if (typeof bot.isValid === "boolean") return bot.isValid;
-    return Boolean(bot.location);
-  } catch {
-    return false;
-  }
-}
 
 function getArmorScore(slotName, typeId) {
   if (!typeId) return 0;
@@ -128,10 +122,11 @@ export default defineSkill({
   priority: SkillPriority.REFLEX_NORMAL,
   interruptible: true,
   isReflex: true,
-  description: "Checks inventory every 40 ticks to equip strictly better armor and an offhand shield.",
+  passive: true,
+  description: "Passively checks inventory every 40 ticks to equip strictly better armor and an offhand shield.",
 
   canRun(ctx) {
-    if (!isBotValid(ctx?.bot)) return false;
+    if (!isEntityValid(ctx?.bot)) return false;
 
     const botKey = ctx.id ?? ctx.bot.id ?? "default";
     const lastCheck = lastCheckByBot.get(botKey) ?? -CHECK_INTERVAL_TICKS;
@@ -139,18 +134,18 @@ export default defineSkill({
       return false;
     }
 
-    if (lastCheckByBot.size > 64) lastCheckByBot.clear();
+    if (lastCheckByBot.size >= 64 && !lastCheckByBot.has(botKey)) {
+      lastCheckByBot.clear();
+    }
     lastCheckByBot.set(botKey, ctx.tick);
 
     return findBestUpgrades(ctx.bot).length > 0;
   },
 
-  start(ctx) {
-    ctx.skillState.equipped = [];
-  },
+  start() {},
 
   tick(ctx) {
-    if (!isBotValid(ctx?.bot)) return SkillResult.failed("bot_invalid");
+    if (!isEntityValid(ctx?.bot)) return SkillResult.failed("bot_invalid");
 
     const upgrades = findBestUpgrades(ctx.bot);
     if (upgrades.length === 0) {

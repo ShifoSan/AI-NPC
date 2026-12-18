@@ -4,6 +4,7 @@ import {
   dist,
   floorPos,
   getBlockSafe,
+  isEntityValid,
   lookAtPos,
   moveDirectTo,
   stopBreaking,
@@ -14,61 +15,64 @@ const TRACK_WINDOW_TICKS = 40;
 const STUCK_DIST_THRESHOLD = 0.4;
 const COOLDOWN_TICKS = 50;
 const MAX_SAMPLE_GAP_TICKS = 15;
+const MOVE_CMD_FRESHNESS_TICKS = 20;
 const STRAFE_DURATION_TICKS = 14;
 const BREAK_TIMEOUT_TICKS = 35;
 const STRAFE_SPEED = 1.0;
 
 const STATIONARY_SKILLS = new Set([
-  "idle",
-  "wait",
-  "chat",
-  "sleep",
-  "craft",
+  "sleepInBed",
+  "virtualCraft",
+  "shieldGuard",
+  "lookAndEmote",
+  "trashCleanup",
+  "ambientChatter",
   "autoEat",
   "autoEquip",
   "unstuckRecovery"
 ]);
 
 const HOLDING_MODES = new Set(["idle", "hold"]);
-const STATIONARY_PHASES = new Set(["scan", "trace", "smelt", "craft", "sleeping"]);
 
-const DIRT_BLOCKS = new Set([
+const STATIONARY_PHASES = new Set([
+  "scan",
+  "trace",
+  "smelt",
+  "craft",
+  "sleeping",
+  "chop",
+  "mine",
+  "find_chest",
+  "find_furnace",
+  "find_bed",
+  "scan_table",
+  "transfer",
+  "face"
+]);
+
+const BREAKABLE_BLOCKS = new Set([
   "minecraft:dirt",
   "minecraft:grass_block",
   "minecraft:coarse_dirt",
   "minecraft:rooted_dirt",
   "minecraft:podzol",
   "minecraft:mycelium",
-  "minecraft:mud"
+  "minecraft:mud",
+  "minecraft:snow_layer",
+  "minecraft:short_grass",
+  "minecraft:tallgrass"
 ]);
 
 const trackerByBot = new Map();
 
-function clampSpeed(speed, fallback = STRAFE_SPEED) {
-  const val = Number.isFinite(speed) ? speed : fallback;
-  return Math.min(1.0, Math.max(0.05, val));
-}
-
-function isBotValid(bot) {
-  if (!bot) return false;
-  try {
-    if (typeof bot.isValid === "function") return bot.isValid();
-    if (typeof bot.isValid === "boolean") return bot.isValid;
-    return Boolean(bot.location);
-  } catch {
-    return false;
-  }
-}
-
 function getTracker(botKey) {
   let tracker = trackerByBot.get(botKey);
   if (!tracker) {
-    if (trackerByBot.size > 64) trackerByBot.clear();
+    if (trackerByBot.size >= 64) trackerByBot.clear();
     tracker = {
       samples: [],
       lastTick: -999,
       lastRecoveryTick: -999,
-      lastMovedTick: -999,
       strafeSign: 1
     };
     trackerByBot.set(botKey, tracker);
@@ -76,44 +80,37 @@ function getTracker(botKey) {
   return tracker;
 }
 
-function isOtherSkillMoving(ctx, tracker) {
+function isOtherSkillMoving(ctx) {
+  if (ctx.isMoving !== true) return false;
+  if (typeof ctx.lastMoveCmdTick !== "number") return false;
+  if (ctx.tick < ctx.lastMoveCmdTick || ctx.tick - ctx.lastMoveCmdTick > MOVE_CMD_FRESHNESS_TICKS) {
+    return false;
+  }
+
   const mode = ctx.skillState?.mode;
   if (typeof mode === "string" && HOLDING_MODES.has(mode)) return false;
 
   const phase = ctx.skillState?.phase;
   if (typeof phase === "string" && STATIONARY_PHASES.has(phase)) return false;
 
-  if (typeof ctx.isMoving === "boolean") return ctx.isMoving;
-
   if (ctx.activeSkill) {
     const activeId = typeof ctx.activeSkill === "string" ? ctx.activeSkill : ctx.activeSkill.id;
     if (activeId && STATIONARY_SKILLS.has(activeId)) return false;
     if (ctx.activeSkill.isReflex) return false;
-    return true;
   }
 
-  // Fallback heuristics when scheduler does not attach activeSkill/isMoving
-  try {
-    if (ctx.bot.isSprinting) return true;
-    const vel = ctx.bot.getVelocity?.();
-    if (vel && Math.hypot(vel.x, vel.z) > 0.002) return true;
-  } catch {}
-
-  const st = ctx.skillState;
-  if (st && (st.targetPos || st.destination || st.goal || st.moving || st.navTarget)) {
-    return true;
-  }
-
-  return ctx.tick - tracker.lastMovedTick <= 80;
+  return true;
 }
 
 function isBreakableObstruction(block) {
   if (!block || block.isAir) return false;
   const id = block.typeId ?? "";
-  return id.includes("leaves") || DIRT_BLOCKS.has(id);
+  return id.includes("leaves") || BREAKABLE_BLOCKS.has(id);
 }
 
 function findHeadObstruction(ctx) {
+  if (ctx.bot.isOnGround === false) return null;
+
   const pos = ctx.bot.location;
   let dir = { x: 1, z: 0 };
   try {
@@ -124,25 +121,32 @@ function findHeadObstruction(ctx) {
     }
   } catch {}
 
-  // Check up to 2 head-height blocks ahead (strictly <= 24 block checks)
-  const headY = Math.floor(pos.y) + 1;
+  // Check up to 4 blocks ahead across head height (floor(y) + 1) and feet height (floor(y))
+  const feetY = Math.floor(pos.y);
+  const headY = feetY + 1;
   const candidates = [
     floorPos({ x: pos.x + dir.x * 0.9, y: headY, z: pos.z + dir.z * 0.9 }),
-    floorPos({ x: pos.x + dir.x * 1.4, y: headY, z: pos.z + dir.z * 1.4 })
+    floorPos({ x: pos.x + dir.x * 1.4, y: headY, z: pos.z + dir.z * 1.4 }),
+    floorPos({ x: pos.x + dir.x * 0.9, y: feetY, z: pos.z + dir.z * 0.9 }),
+    floorPos({ x: pos.x + dir.x * 1.4, y: feetY, z: pos.z + dir.z * 1.4 })
   ];
 
   const seen = new Set();
+  let checks = 0;
   for (const blockPos of candidates) {
     const key = `${blockPos.x},${blockPos.y},${blockPos.z}`;
     if (seen.has(key)) continue;
     seen.add(key);
 
     const block = getBlockSafe(ctx.dimension, blockPos);
+    checks++;
     if (isBreakableObstruction(block)) {
+      ctx.budget?.consumeScan?.(checks);
       return blockPos;
     }
   }
 
+  if (checks > 0) ctx.budget?.consumeScan?.(checks);
   return null;
 }
 
@@ -175,10 +179,10 @@ export default defineSkill({
   priority: SkillPriority.REFLEX_NORMAL,
   interruptible: true,
   isReflex: true,
-  description: "Detects movement stalls over 40 ticks and recovers via jump, strafe, or clearing head-height leaf/dirt.",
+  description: "Detects real movement stalls over 40 ticks and recovers via jump, strafe, or clearing foliage/dirt.",
 
   canRun(ctx) {
-    if (!isBotValid(ctx?.bot)) return false;
+    if (!isEntityValid(ctx?.bot)) return false;
 
     const botKey = ctx.id ?? ctx.bot.id ?? "default";
     const tracker = getTracker(botKey);
@@ -187,19 +191,13 @@ export default defineSkill({
     if (ctx.tick < tracker.lastTick || ctx.tick - tracker.lastTick > MAX_SAMPLE_GAP_TICKS) {
       tracker.samples = [];
     }
-
-    const prevSample = tracker.samples[tracker.samples.length - 1];
-    if (prevSample && dist(prevSample.pos, pos) >= 0.15) {
-      tracker.lastMovedTick = ctx.tick;
-    }
-
     tracker.lastTick = ctx.tick;
 
     if (ctx.tick - tracker.lastRecoveryTick < COOLDOWN_TICKS) {
       return false;
     }
 
-    if (!isOtherSkillMoving(ctx, tracker)) {
+    if (!isOtherSkillMoving(ctx)) {
       tracker.samples = [];
       return false;
     }
@@ -246,18 +244,19 @@ export default defineSkill({
       try {
         ctx.bot.jump();
       } catch {}
-      moveDirectTo(ctx, state.strafeTarget, clampSpeed(STRAFE_SPEED));
+      moveDirectTo(ctx, state.strafeTarget, STRAFE_SPEED);
     }
   },
 
   tick(ctx) {
-    if (!isBotValid(ctx?.bot)) return SkillResult.failed("bot_invalid");
+    if (!isEntityValid(ctx?.bot)) return SkillResult.failed("bot_invalid");
 
     const state = ctx.skillState;
     const elapsed = ctx.tick - state.startTick;
 
     if (state.mode === "break") {
       const block = getBlockSafe(ctx.dimension, state.obstructionPos);
+      ctx.budget?.consumeScan?.(1);
       if (!block || block.isAir) {
         stopBreaking(ctx);
         return SkillResult.success("cleared_obstruction");
@@ -275,7 +274,7 @@ export default defineSkill({
         try {
           ctx.bot.jump();
         } catch {}
-        moveDirectTo(ctx, state.strafeTarget, clampSpeed(STRAFE_SPEED));
+        moveDirectTo(ctx, state.strafeTarget, STRAFE_SPEED);
         return SkillResult.running();
       }
 
@@ -289,7 +288,7 @@ export default defineSkill({
     }
 
     if (state.strafeTarget) {
-      moveDirectTo(ctx, state.strafeTarget, clampSpeed(STRAFE_SPEED));
+      moveDirectTo(ctx, state.strafeTarget, STRAFE_SPEED);
     }
 
     if (dist(ctx.bot.location, state.startPos) >= STUCK_DIST_THRESHOLD) {
